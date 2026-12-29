@@ -418,6 +418,8 @@ mod tests {
     };
 
     const OFFSET: i64 = 86_400_750_000_000;
+    const SECOND: i64 = 1_000_000_000;
+    const LEAF_TIME: &str = "builtin_interfaces/Time end";
 
     fn time(sec: i32, nanosec: u32) -> Time {
         Time { sec, nanosec }
@@ -770,17 +772,43 @@ mod tests {
     }
 
     #[test]
-    fn types_shared_at_every_level_are_read_once() {
-        at_once(|| {
-            for leaf in ["uint8 end", "builtin_interfaces/Time end"] {
-                let definition = nested(MAX_DEPTH - 1, 4, leaf);
-                assert!(Layout::parse("a_msgs/msg/A", &definition).is_some());
-                let message = Cdr::new().u32(1).u32(1).0;
+    fn times_below_types_shared_at_every_level_are_shifted() {
+        const WIDTH: usize = 4;
+        let depth = MAX_DEPTH - 1;
+        at_once(move || {
+            for (leaf, leaf_has_time) in [("uint32[2] end", false), (LEAF_TIME, true)] {
+                let definition = nested(depth, WIDTH, leaf).replace(" a\n", "[] a\n");
+                let definition = definition.replacen("===\n", &format!("{LEAF_TIME}\n===\n"), 1);
+                let message = |leaf_sec, sec| {
+                    let mut data = Cdr::new();
+                    for _ in 0..depth {
+                        data = data.u32(1);
+                    }
+                    data = data.u32(leaf_sec).u32(5);
+                    for _ in 0..depth * (WIDTH - 1) {
+                        data = data.u32(0);
+                    }
+                    data.u32(sec).u32(5).0
+                };
+                let leaf_sec = if leaf_has_time { 86_401 } else { 1 };
                 assert_eq!(
-                    shifted("a_msgs/msg/A", &definition, message.clone(), OFFSET),
-                    message
+                    shifted("a_msgs/msg/A", &definition, message(1, 2), 86_400 * SECOND),
+                    message(leaf_sec, 86_402),
+                    "{leaf}"
                 );
             }
+        });
+    }
+
+    #[test]
+    fn sizes_of_types_shared_at_every_level_are_added_up() {
+        at_once(|| {
+            let definition = nested(MAX_DEPTH - 1, 4, "uint8 end");
+            let definition = definition.replacen("===\n", &format!("{LEAF_TIME}\n===\n"), 1);
+            let layout = Layout::parse("a_msgs/msg/A", &definition).unwrap();
+            let sizes: Vec<_> = layout.types.iter().map(|t| t.min_size).collect();
+            let expected: Vec<_> = (0..MAX_DEPTH as u32 - 1).map(|n| 4usize.pow(n)).collect();
+            assert_eq!(sizes[..expected.len()], expected);
         });
     }
 
