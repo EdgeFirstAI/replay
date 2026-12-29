@@ -208,7 +208,10 @@ fn main() {
     let service_handler = ServiceHandler::new();
     if args.system {
         info!("Stopping system services before replay");
-        service_handler.stop_services(selection.publish.keys());
+        if let Err(e) = service_handler.stop_services(selection.publish.keys()) {
+            error!("{e}");
+            process::exit(1);
+        }
     } else {
         info!("Keeping system services running");
     }

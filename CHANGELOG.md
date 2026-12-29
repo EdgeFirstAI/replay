@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `cmd_vel`, `safety_stop`, `estop`, `controller/stop`, `controller/mode`, `controller/cmd`, `follow/enable`, `planner/goal_pose`, `planner/goal`, `robot/cmd_vel` and `robot/safety_stop` are not published unless `--allow-command-topics` names them. Only these exact names are held back.
 - **Breaking:** The Zenoh session is opened in the hostname namespace, and topics are published under their recorded name without the leading `/` instead of under `rt/`.
 - **Breaking:** `--dma-topic` defaults to `camera/frame`. `--topics`, `--ignore-topics`, `--dma-topic` and `--camera-image-topic` take names without the `rt/` prefix, with an optional leading `/`.
+- **Breaking:** `--system` exits with status 1 before anything is published when a service cannot be stopped, instead of logging a warning and going on.
 - `CameraFrame` tensor `storage_kind` and `dtype` are taken from the HAL vocabulary (`TensorMemory::DmaBuf.code()`, `DType::U8.code()`) instead of literal numbers, and `format` is the HAL wire name from `PixelFormat::as_str()`. The values on the wire are unchanged (`2`, `0`, `"NV12"`/`"YUYV"`) (EDGEAI-2196).
 - Added a direct dependency on `edgefirst-tensor` 0.34.1 (`static` feature only) for the shared tensor vocabulary (EDGEAI-2196).
 - **Breaking:** Minimum supported Rust version is now 1.94, declared as `rust-version` in `Cargo.toml` (EDGEAI-2196).

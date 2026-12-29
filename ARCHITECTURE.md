@@ -115,7 +115,7 @@ The embedded `services.json` file maps topics to the services that publish them.
 }
 ```
 
-Topics without an entry stop no service. Units that are not installed are skipped.
+Topics without an entry stop no service. Units that are not installed or not running are skipped. Replay exits before publishing when a unit cannot be stopped.
 
 ## Data Flow
 

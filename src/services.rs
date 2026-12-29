@@ -4,14 +4,17 @@
 //! System service management for topic conflict resolution.
 
 use crate::topics::relative;
-use log::{debug, info, warn};
+use log::{debug, info};
 use std::{
     collections::{BTreeSet, HashMap},
-    process::Command,
+    process::{Command, Output},
 };
 
 /// Exit status of `systemctl stop` for a unit that is not loaded.
 const NOT_LOADED: i32 = 5;
+
+/// Output of `systemctl is-active` for a unit that is not running.
+const STOPPED_STATES: [&str; 3] = ["inactive", "failed", "unknown"];
 
 /// Prefix of the unit names on images that install the services under their
 /// package name.
@@ -20,24 +23,30 @@ const UNIT_PREFIX: &str = "edgefirst-";
 /// Maps topics to the services that publish them.
 pub struct ServiceHandler {
     services: HashMap<String, Vec<String>>,
+    /// The `systemctl` program and the arguments before its action.
+    systemctl: Vec<String>,
 }
 
 impl ServiceHandler {
     pub fn new() -> Self {
         let services =
             serde_json::from_str(include_str!("services.json")).expect("services.json is valid");
-        Self { services }
+        Self {
+            services,
+            systemctl: vec!["systemctl".to_owned()],
+        }
     }
 
     /// Stops the services that publish any of `topics`, under both of their
-    /// unit names. Units that are not installed are skipped.
-    pub fn stop_services<'a, I>(&self, topics: I)
+    /// unit names. Units that are not installed or not running are skipped.
+    /// Returns an error that names the first unit that could not be stopped.
+    pub fn stop_services<'a, I>(&self, topics: I) -> Result<(), String>
     where
         I: IntoIterator<Item = &'a String>,
     {
-        for unit in self.units(topics) {
-            Self::stop_unit(&unit);
-        }
+        self.units(topics)
+            .iter()
+            .try_for_each(|unit| self.stop_unit(unit))
     }
 
     fn units<'a, I>(&self, topics: I) -> BTreeSet<String>
@@ -61,16 +70,35 @@ impl ServiceHandler {
             .map_or(&[], Vec::as_slice)
     }
 
-    fn stop_unit(unit: &str) {
+    /// Stops `unit` and returns why it may still be running.
+    fn stop_unit(&self, unit: &str) -> Result<(), String> {
         debug!("Stopping {unit}");
-        match Command::new("systemctl").args(["stop", unit]).output() {
-            Err(e) => warn!("Could not stop {unit}: {e}"),
-            Ok(out) if out.status.success() => info!("Stopped {unit}"),
-            Ok(out) if out.status.code() == Some(NOT_LOADED) => {
-                debug!("{unit} is not installed")
-            }
-            Ok(out) => warn!("Could not stop {unit}: {out:?}"),
+        let stop = self.systemctl("stop", unit)?;
+        if stop.status.success() {
+            info!("Stopped {unit}");
+            return Ok(());
         }
+        if stop.status.code() == Some(NOT_LOADED) {
+            debug!("{unit} is not installed");
+            return Ok(());
+        }
+        let state = self.systemctl("is-active", unit)?;
+        let state = String::from_utf8_lossy(&state.stdout);
+        if STOPPED_STATES.contains(&state.trim()) {
+            debug!("{unit} is not running");
+            return Ok(());
+        }
+        let reason = String::from_utf8_lossy(&stop.stderr);
+        Err(format!("Could not stop {unit}: {}", reason.trim()))
+    }
+
+    fn systemctl(&self, action: &str, unit: &str) -> Result<Output, String> {
+        let (program, options) = self.systemctl.split_first().expect("a program");
+        Command::new(program)
+            .args(options)
+            .args([action, unit])
+            .output()
+            .map_err(|e| format!("Could not stop {unit}: {program}: {e}"))
     }
 }
 
@@ -134,6 +162,67 @@ mod tests {
     fn a_service_is_stopped_once() {
         assert_eq!(units(&["/camera/h264", "/camera/info"]).len(), 2);
     }
+
+    /// Stops the services of `/camera/info` and `/imu` with a shell script in
+    /// place of `systemctl`, whose `$1` is the action and `$2` the unit.
+    fn stop_with(script: &str) -> Result<(), String> {
+        let handler = ServiceHandler {
+            systemctl: ["sh", "-c", script, "systemctl"].map(String::from).into(),
+            ..ServiceHandler::new()
+        };
+        handler.stop_services(&["/camera/info".to_string(), "/imu".to_string()])
+    }
+
+    #[test]
+    fn units_that_stop_or_are_not_installed_are_no_error() {
+        assert_eq!(stop_with("exit 0"), Ok(()));
+        assert_eq!(stop_with("[ $1 = stop ] && exit 5; echo active"), Ok(()));
+        assert_eq!(
+            stop_with("case $2 in edgefirst-*) exit 5;; esac; [ $1 = stop ]"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn units_that_are_not_running_are_no_error() {
+        for state in STOPPED_STATES {
+            let script = format!("[ $1 = stop ] && exit 1; echo {state}; exit 3");
+            assert_eq!(stop_with(&script), Ok(()), "{state}");
+        }
+    }
+
+    #[test]
+    fn a_unit_that_keeps_running_is_an_error_that_names_it() {
+        for state in ["active", "activating", "deactivating", "reloading", ""] {
+            let script = format!(
+                "[ $2 = imu ] || exit 0; [ $1 = stop ] && {{ echo denied >&2; exit 4; }}; \
+                 echo {state}"
+            );
+            assert_eq!(
+                stop_with(&script),
+                Err("Could not stop imu: denied".to_string()),
+                "{state}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_unit_is_stopped_after_an_error() {
+        let error = stop_with("[ $1 = stop ] && { echo $2 >&2; exit 1; }; echo active");
+        assert_eq!(error, Err("Could not stop camera: camera".to_string()));
+    }
+
+    #[test]
+    fn a_missing_systemctl_is_an_error() {
+        let handler = ServiceHandler {
+            systemctl: vec!["/nonexistent/systemctl".to_string()],
+            ..ServiceHandler::new()
+        };
+        let error = handler.stop_services(&["/imu".to_string()]).unwrap_err();
+        assert!(error.contains("edgefirst-imu"), "{error}");
+        assert_eq!(handler.stop_services(&["/unknown".to_string()]), Ok(()));
+    }
+
     /// Topics that no stopped service publishes and that do not command the
     /// robot.
     const HARMLESS: [&str; 1] = ["tf_static"];
