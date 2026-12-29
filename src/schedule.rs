@@ -3,7 +3,7 @@
 
 //! Order in which the messages of a recording are sent.
 
-use crate::timeline::Timeline;
+use crate::timeline::Times;
 use mcap::Message;
 use std::collections::BTreeMap;
 
@@ -13,18 +13,16 @@ pub const MAX_HELD: usize = 64 << 20;
 /// Yields messages by playback time, and those with the same time in file
 /// order.
 ///
-/// A message is held while one that is due before it is still to be read.
+/// A message is held while one that is due before it is known to follow.
 /// When more than [`MAX_HELD`] bytes are held, the one due first is yielded
 /// without waiting, and a message read later that was due before it is
 /// yielded as soon as it is read.
 pub struct Schedule<'a, I> {
     messages: I,
-    timeline: &'a Timeline,
+    times: Times<'a>,
     held: BTreeMap<(i128, usize), Message<'static>>,
     held_bytes: usize,
     max_held: usize,
-    /// Position in the file after the last message read.
-    next: usize,
 }
 
 impl<'a, I> Schedule<'a, I>
@@ -33,21 +31,20 @@ where
 {
     /// `messages` are the published messages with their position in the file,
     /// in file order.
-    pub fn new(messages: I, timeline: &'a Timeline) -> Self {
+    pub fn new(messages: I, times: Times<'a>) -> Self {
         Self {
             messages,
-            timeline,
+            times,
             held: BTreeMap::new(),
             held_bytes: 0,
             max_held: MAX_HELD,
-            next: 0,
         }
     }
 
-    fn release(&mut self) -> Option<(usize, Message<'static>)> {
-        let ((_, index), message) = self.held.pop_first()?;
+    fn release(&mut self) -> Option<(usize, i128, Message<'static>)> {
+        let ((due, index), message) = self.held.pop_first()?;
         self.held_bytes -= size(&message);
-        Some((index, message))
+        Some((index, due, message))
     }
 }
 
@@ -55,22 +52,21 @@ impl<I> Iterator for Schedule<'_, I>
 where
     I: Iterator<Item = (usize, Message<'static>)>,
 {
-    type Item = (usize, Message<'static>);
+    /// Position in the file, playback time and message.
+    type Item = (usize, i128, Message<'static>);
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             if let Some(((due, _), _)) = self.held.first_key_value() {
-                if *due <= self.timeline.earliest_from(self.next) || self.held_bytes > self.max_held
-                {
+                if *due <= self.times.earliest() || self.held_bytes > self.max_held {
                     return self.release();
                 }
             }
             let Some((index, message)) = self.messages.next() else {
                 return self.release();
             };
-            self.next = index + 1;
             self.held_bytes += size(&message);
-            self.held.insert((self.timeline.due(index), index), message);
+            self.held.insert((self.times.due(index), index), message);
         }
     }
 }
@@ -84,21 +80,22 @@ fn size(message: &Message) -> usize {
 mod tests {
     use super::*;
     use crate::testing::{Recording, MS, SEC, T0};
+    use crate::timeline::Timeline;
 
     /// Positions in the order they are yielded, and the most bytes held.
     fn order(data: &[u8], published: fn(&str) -> bool, max_held: usize) -> (Vec<usize>, usize) {
-        let timeline = Timeline::read(data, None, published).unwrap();
+        let timeline = Timeline::read(data, None, &published).unwrap();
         let messages = crate::messages(data)
             .unwrap()
             .enumerate()
             .filter(|(_, m)| published(&m.channel.topic));
         let mut schedule = Schedule {
             max_held,
-            ..Schedule::new(messages, &timeline)
+            ..Schedule::new(messages, timeline.times().unwrap())
         };
         let mut most = 0;
         let mut order = Vec::new();
-        while let Some((index, _)) = schedule.next() {
+        while let Some((index, _, _)) = schedule.next() {
             order.push(index);
             most = most.max(schedule.held_bytes);
         }

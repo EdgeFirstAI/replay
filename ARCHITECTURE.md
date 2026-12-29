@@ -55,17 +55,18 @@ Topic names and selection:
 
 ### timeline.rs
 
-The playback time of each message, computed once before the first loop:
+The playback time of each message. Two readings of the log times before the first loop find the typical intervals and the long pauses, and each loop then computes the times while the file is read:
 
 - Log times come from the message indexes, or from the messages when the indexes are missing or incomplete
 - `clock_step` Metadata records are read through the summary, or by a scan of the file, and each step is subtracted from the messages logged after it
-- The typical interval of a topic is the median gap between its messages
+- The typical interval of a topic is the median gap between its messages, to within 1/64
 - On the timeline sorted by log time, a gap longer than ten typical intervals of the topic that ends it is shortened to one interval
 - A message logged before the previous one of its topic is due with the latest message before it in the file
+- The log times of at most 16,384 messages are held at once, whatever the length of the recording. What is kept for the whole recording is one entry for each clock step, each shortened pause and each topic
 
 ### schedule.rs
 
-Puts the messages in the order of their playback times while the file is read. A message is held while the timeline has an earlier one further on in the file, up to 64 MiB in total. Beyond that the earliest message held is sent without waiting.
+Puts the messages in the order of their playback times while the file is read. A message is held while the timeline has an earlier one among the next 16,384 in the file, up to 64 MiB in total. Beyond that the earliest message held is sent without waiting.
 
 ### restamp.rs
 

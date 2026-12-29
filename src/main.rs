@@ -177,7 +177,7 @@ fn main() {
         Ok(v) => v,
         Err(e) => {
             error!("Could not open mcap file: {:?}", e);
-            return;
+            process::exit(1);
         }
     };
     info!("Opened MCAP file {:?}", args.mcap);
@@ -219,13 +219,20 @@ fn main() {
     }
 
     let session = zenoh::open(args.clone()).wait().unwrap();
-    if let Err(e) = replay(&args, &mapped, summary.as_ref(), &selection, &session, &run) {
-        error!("Could not parse mcap file: {:?}", e);
+    let result = replay(&args, &mapped, summary.as_ref(), &selection, &session, &run);
+    drop(session);
+    if let Err(e) = result {
+        error!("Could not replay {:?}: {e}", args.mcap);
+        process::exit(1);
     }
 }
 
 /// Publishes the selected topics of a recording on `session` until `run` is
 /// cleared, or once with `--one-shot`.
+///
+/// # Errors
+///
+/// When the recording cannot be read, or when a pass has nothing to send.
 fn replay(
     args: &Args,
     data: &[u8],
@@ -233,9 +240,9 @@ fn replay(
     selection: &Selection,
     session: &Session,
     run: &AtomicBool,
-) -> mcap::McapResult<()> {
+) -> Result<(), Box<dyn Error>> {
     let published = |topic: &str| selection.publish.contains_key(topic);
-    let timeline = Timeline::read(data, summary, published)?;
+    let timeline = Timeline::read(data, summary, &published)?;
     let timestamp_id = TimestampId::from(session.zid());
     let src_pid = process::id();
     let mut restamper = Restamper::default();
@@ -265,7 +272,7 @@ fn replay(
         let messages = messages(data)?
             .enumerate()
             .filter(|(_, message)| published(&message.channel.topic));
-        for (index, mut message) in Schedule::new(messages, &timeline) {
+        for (_, due, mut message) in Schedule::new(messages, timeline.times()?) {
             let Some(key) = selection.publish.get(&message.channel.topic) else {
                 continue;
             };
@@ -283,8 +290,8 @@ fn replay(
                 continue;
             }
 
-            let start = first.get_or_insert_with(|| Start::now(index, message.log_time));
-            let due = Duration::from_nanos(timeline.offset(start.index, index));
+            let start = first.get_or_insert_with(|| Start::now(due, message.log_time));
+            let due = Duration::from_nanos(timeline::offset(start.due, due));
             let due = Duration::try_from_secs_f64(due.as_secs_f64() / args.replay_speed)
                 .unwrap_or(Duration::MAX);
             sleep(due.saturating_sub(start.instant.elapsed()));
@@ -347,8 +354,7 @@ fn replay(
         }
 
         if first.is_none() {
-            warn!("There are no messages to publish");
-            return Ok(());
+            return Err("nothing was selected to publish".into());
         }
         if args.one_shot || !run.load(Ordering::Relaxed) {
             return Ok(());
@@ -359,17 +365,17 @@ fn replay(
 
 /// Start of one pass through a recording.
 struct Start {
-    /// Position in the file of the message sent first.
-    index: usize,
+    /// Playback time of the message sent first.
+    due: i128,
     instant: Instant,
     /// Nanoseconds from the log time of that message to the current time.
     restamp_offset: i64,
 }
 
 impl Start {
-    fn now(index: usize, log_time: u64) -> Self {
+    fn now(due: i128, log_time: u64) -> Self {
         Self {
-            index,
+            due,
             instant: Instant::now(),
             restamp_offset: offset_between(log_time, unix_nanos(SystemTime::now())),
         }
@@ -964,7 +970,7 @@ mod tests {
     }
 
     #[test]
-    fn a_loop_ends_when_there_is_nothing_to_send() {
+    fn a_loop_ends_with_an_error_when_nothing_was_selected() {
         let mut recording = Recording::new();
         recording.json("/cmd_vel", T0, "{}");
         let data = recording.finish();
@@ -975,14 +981,14 @@ mod tests {
         let (done, finished) = std::sync::mpsc::channel();
         let ended = std::thread::scope(|scope| {
             scope.spawn(|| {
-                replay(&args, &data, None, &selection, &sessions.replay, &run).unwrap();
-                let _ = done.send(());
+                let result = replay(&args, &data, None, &selection, &sessions.replay, &run);
+                let _ = done.send(result.map_err(|e| e.to_string()));
             });
             let ended = finished.recv_timeout(Duration::from_secs(5));
             run.store(false, Ordering::Relaxed);
             ended
         });
-        assert_eq!(ended, Ok(()));
+        assert_eq!(ended, Ok(Err("nothing was selected to publish".into())));
     }
 
     #[test]

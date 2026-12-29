@@ -189,6 +189,10 @@ What `--restamp` shifts in a message:
 - JSON messages are not changed.
 - A message whose definition is missing or cannot be read, or that does not fit its definition, is published with its recorded times. A warning is logged once for the schema or the topic.
 
+### Exit status
+
+Replay exits with status 1 when the file cannot be opened or read, when `--system` cannot stop a service, and when no message was selected to publish, for example because the file has only topics that are ignored or held back.
+
 ### System services
 
 `--system` stops the services that publish the replayed topics before the replay starts: camera, radarpub, imu, navsat, lidarpub, fusion, model, costmap, planner, controller, odometry and local_time. Both unit names are covered, for example `camera` and `edgefirst-camera`. Topics that are ignored or held back do not stop a service. Units that are not installed or not running are skipped. If a unit cannot be stopped, for example without root privileges, replay logs an error that names it and exits with status 1 before publishing anything; units stopped until then stay stopped. A program that starts replay as a systemd service has to check that the service is still running afterwards, because the start itself succeeds. The services are not started again afterwards. The robot bridge is not stopped.
