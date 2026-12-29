@@ -67,7 +67,8 @@ ALLOW_COMMAND_TOPICS=""
 
 # Hostname to remove from the start of the recorded topic names, for recordings
 # that store topics as /<hostname>/camera/h264 but do not say which host made
-# them. When empty, only a prefix named by the recording itself is removed.
+# them. It is ignored for recordings that do. When empty, only a prefix named
+# by the recording itself is removed.
 # Example: RECORDED_HOSTNAME="verdin-imx8mp-12345678"
 RECORDED_HOSTNAME=""
 

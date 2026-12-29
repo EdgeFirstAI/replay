@@ -143,10 +143,11 @@ edgefirst-replay drive.mcap --recorded-hostname verdin-imx8mp-12345678
 ```
 
 - The name is compared exactly, including upper and lower case. Topics that do not start with it are published as stored.
-- The option is used instead of the record when the file has one. A warning is logged when they disagree, for example because `RECORDED_HOSTNAME` is still set for another recording.
+- The option is for recordings without a usable record. When the recording has one, the option is ignored and a warning is logged.
+- When two topics would get the same name, for example `/controller/status` and `/status` with `--recorded-hostname controller`, the name is not a hostname. Replay and `--list` stop with status 1 and name both topics.
 - The hostname is removed first. The topic filters and `--system` use the name without it, and `--list` prints it that way.
-- A topic that commands the robot is held back by its recorded name, by its name without the hostname in the record, and by its name without the one in the option. A wrong `--recorded-hostname` therefore does not release a command: with `--recorded-hostname controller`, `/controller/stop` is held back although it would be published as `stop`.
-- `--allow-command-topics` takes the name without the hostname: `cmd_vel` releases `/<host>/cmd_vel`. A topic that is held back only because of one of its other names cannot be released. Correct or leave out `--recorded-hostname` instead.
+- A topic that commands the robot is held back by its recorded name as well as by its name without the hostname. A wrong `--recorded-hostname` therefore does not release a command: with `--recorded-hostname controller`, `/controller/stop` is held back although it would be published as `stop`.
+- `--allow-command-topics` takes the name without the hostname: `cmd_vel` releases `/<host>/cmd_vel`. A topic that is held back only because of its recorded name cannot be released. Correct or leave out `--recorded-hostname` instead.
 - Until the hostname is removed, `/<host>/cmd_vel` is not held back. It is published as `<hostname>/<host>/cmd_vel`. The warning says how many topics would be held back.
 - A record that is damaged or malformed, or several that differ, stop replay and `--list` with status 1, unless the option is given. A file that was cut off, for example by a power loss, is replayed as far as it goes.
 
@@ -216,7 +217,7 @@ What `--restamp` shifts in a message:
 
 ### Exit status
 
-Replay exits with status 1 when the file cannot be opened or read, when its `recording_host` record cannot be used, when `--system` cannot stop a service, and when no message was selected to publish, for example because the file has only topics that are ignored or held back.
+Replay exits with status 1 when the file cannot be opened or read, when its `recording_host` record cannot be used, when removing the recorded hostname would give two topics the same name, when `--system` cannot stop a service, and when no message was selected to publish, for example because the file has only topics that are ignored or held back.
 
 ### System services
 

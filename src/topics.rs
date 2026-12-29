@@ -3,7 +3,7 @@
 
 //! Topic names and the choice of which recorded topics are published.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use zenoh::key_expr::OwnedKeyExpr;
 
 /// Topics that command the robot, by their exact names.
@@ -37,33 +37,25 @@ pub fn without_host<'a>(topic: &'a str, host: Option<&str>) -> (&'a str, bool) {
     (bare.unwrap_or(name), bare.is_some())
 }
 
-/// Hostnames that the recorded topics start with.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Hosts {
-    /// Hostname that is removed from the topics.
-    pub removed: Option<String>,
-    /// Hostname that the recording says its topics start with.
-    pub recorded: Option<String>,
-}
-
-impl Hosts {
-    /// Name that `topic` is published under.
-    pub fn name<'a>(&self, topic: &'a str) -> &'a str {
-        without_host(topic, self.removed.as_deref()).0
-    }
-
-    /// Whether `topic` commands the robot by its recorded name or by its name
-    /// without either hostname.
-    fn is_command(&self, topic: &str) -> bool {
-        [None, self.removed.as_deref(), self.recorded.as_deref()]
-            .iter()
-            .any(|host| is_command(without_host(topic, *host).0))
-    }
-}
-
 /// Whether `name` is one of [`COMMAND_TOPICS`].
 pub fn is_command(name: &str) -> bool {
     COMMAND_TOPICS.contains(&name)
+}
+
+/// Returns two of `topics` that have the same name without `host` although
+/// their recorded names differ, and that name.
+pub fn name_clash<'a>(
+    topics: &'a HashSet<String>,
+    host: &str,
+) -> Option<(&'a str, &'a str, &'a str)> {
+    let mut sorted: Vec<&str> = topics.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    let mut names = HashMap::new();
+    sorted.into_iter().find_map(|topic| {
+        let (name, removed) = without_host(topic, Some(host));
+        let (other, other_removed) = names.insert(name, (topic, removed))?;
+        (removed || other_removed).then_some((other, topic, name))
+    })
 }
 
 /// Returns the Zenoh key `topic` is published on, or `None` when the name is
@@ -90,22 +82,23 @@ pub struct Selection {
 /// Selects the topics to publish.
 ///
 /// `include` and `ignore` are key expressions; an empty `include` selects
-/// every topic and `ignore` wins over `include`. A topic that commands the
-/// robot by any of its names in `hosts` also has to be named in `released`.
-/// `include`, `ignore` and `released` apply to the name it is published under.
+/// every topic and `ignore` wins over `include`. They and `released` apply to
+/// the name a topic is published under, which is its recorded name without
+/// `host`. A topic that has one of these two names in [`COMMAND_TOPICS`] also
+/// has to be named in `released`.
 pub fn select<I>(
     recorded: I,
     include: &[OwnedKeyExpr],
     ignore: &[OwnedKeyExpr],
     released: &[String],
-    hosts: &Hosts,
+    host: Option<&str>,
 ) -> Selection
 where
     I: IntoIterator<Item = String>,
 {
     let mut selection = Selection::default();
     for topic in recorded {
-        let name = hosts.name(&topic);
+        let (name, _) = without_host(&topic, host);
         if name == CLOCK_STEP_TOPIC {
             continue;
         }
@@ -117,7 +110,8 @@ where
         if !included || ignore.iter().any(|t| t.includes(&key)) {
             continue;
         }
-        if hosts.is_command(&topic) && !released.iter().any(|t| t == key.as_str()) {
+        let commands = is_command(name) || is_command(relative(&topic));
+        if commands && !released.iter().any(|t| t == key.as_str()) {
             selection.held_back.insert(topic);
             continue;
         }
@@ -145,13 +139,6 @@ mod tests {
         selection.publish.values().map(|k| k.as_str()).collect()
     }
 
-    fn removed(host: &str) -> Hosts {
-        Hosts {
-            removed: Some(host.to_string()),
-            recorded: None,
-        }
-    }
-
     fn recorded_commands() -> Vec<String> {
         COMMAND_TOPICS.iter().map(|t| format!("/{t}")).collect()
     }
@@ -163,7 +150,7 @@ mod tests {
             &[],
             &[],
             &[],
-            &Hosts::default(),
+            None,
         );
         assert_eq!(
             published(&s),
@@ -173,7 +160,7 @@ mod tests {
 
     #[test]
     fn command_topics_are_held_back_by_default() {
-        let s = select(recorded_commands(), &[], &[], &[], &Hosts::default());
+        let s = select(recorded_commands(), &[], &[], &[], None);
         assert!(s.publish.is_empty(), "{s:?}");
         assert_eq!(s.held_back.len(), COMMAND_TOPICS.len());
     }
@@ -181,13 +168,7 @@ mod tests {
     #[test]
     fn including_a_command_topic_does_not_release_it() {
         for pattern in ["**", "cmd_vel", "planner/*"] {
-            let s = select(
-                recorded_commands(),
-                &keys(&[pattern]),
-                &[],
-                &[],
-                &Hosts::default(),
-            );
+            let s = select(recorded_commands(), &keys(&[pattern]), &[], &[], None);
             assert!(s.publish.is_empty(), "{pattern}: {s:?}");
         }
     }
@@ -195,13 +176,7 @@ mod tests {
     #[test]
     fn only_the_released_command_topic_is_published() {
         for released in COMMAND_TOPICS {
-            let s = select(
-                recorded_commands(),
-                &[],
-                &[],
-                &[released.to_string()],
-                &Hosts::default(),
-            );
+            let s = select(recorded_commands(), &[], &[], &[released.to_string()], None);
             assert_eq!(published(&s), [released]);
             assert_eq!(s.held_back.len(), COMMAND_TOPICS.len() - 1);
         }
@@ -215,7 +190,7 @@ mod tests {
             &[],
             &keys(&["cmd_vel"]),
             &released,
-            &Hosts::default(),
+            None,
         );
         assert!(ignored.publish.is_empty());
         let excluded = select(
@@ -223,7 +198,7 @@ mod tests {
             &keys(&["imu"]),
             &[],
             &released,
-            &Hosts::default(),
+            None,
         );
         assert!(excluded.publish.is_empty());
     }
@@ -235,7 +210,7 @@ mod tests {
             &[],
             &[],
             &[],
-            &Hosts::default(),
+            None,
         );
         assert_eq!(published(&s), ["base/cmd_vel"]);
     }
@@ -243,7 +218,7 @@ mod tests {
     #[test]
     fn topics_beside_the_command_topics_are_published() {
         let names = ["/controller/status", "/planner/plan", "/follow/status"];
-        let s = select(recorded(&names), &[], &[], &[], &Hosts::default());
+        let s = select(recorded(&names), &[], &[], &[], None);
         assert_eq!(s.publish.len(), names.len());
     }
 
@@ -255,7 +230,7 @@ mod tests {
             &keys(&["camera/**", "costmap/**"]),
             &keys(&["costmap/*"]),
             &[],
-            &Hosts::default(),
+            None,
         );
         assert_eq!(published(&s), ["camera/h264", "camera/info"]);
     }
@@ -263,13 +238,7 @@ mod tests {
     #[test]
     fn clock_steps_are_never_published() {
         for include in [vec![], keys(&["clock_step"])] {
-            let s = select(
-                recorded(&["/clock_step", "/imu"]),
-                &include,
-                &[],
-                &[],
-                &Hosts::default(),
-            );
+            let s = select(recorded(&["/clock_step", "/imu"]), &include, &[], &[], None);
             assert!(!s.publish.contains_key("/clock_step"));
         }
     }
@@ -277,7 +246,7 @@ mod tests {
     #[test]
     fn names_that_are_not_single_keys_are_not_published() {
         let names = ["/**", "/*", "/cmd_$*", "//cmd_vel", "/a#b", "/"];
-        let s = select(recorded(&names), &[], &[], &[], &Hosts::default());
+        let s = select(recorded(&names), &[], &[], &[], None);
         assert!(s.publish.is_empty(), "{s:?}");
         assert_eq!(s.invalid.len(), names.len());
     }
@@ -288,18 +257,12 @@ mod tests {
             let behind = format!("/unit-7/{topic}");
             for include in [vec![], keys(&["**"]), keys(&[topic])] {
                 let recorded = recorded(&[&behind]);
-                let s = select(recorded, &include, &[], &[], &removed("unit-7"));
+                let s = select(recorded, &include, &[], &[], Some("unit-7"));
                 assert!(s.publish.is_empty(), "{s:?}");
                 assert_eq!(s.held_back, BTreeSet::from([behind.clone()]));
             }
             let released = [topic.to_string()];
-            let s = select(
-                recorded(&[&behind]),
-                &[],
-                &[],
-                &released,
-                &removed("unit-7"),
-            );
+            let s = select(recorded(&[&behind]), &[], &[], &released, Some("unit-7"));
             assert_eq!(published(&s), [topic]);
         }
     }
@@ -312,7 +275,7 @@ mod tests {
             &keys(&["camera/**"]),
             &keys(&["camera/info"]),
             &[],
-            &removed("unit-7"),
+            Some("unit-7"),
         );
         assert_eq!(published(&s), ["camera/h264"]);
         assert!(s.publish.contains_key("/unit-7/camera/h264"));
@@ -331,7 +294,7 @@ mod tests {
             assert_eq!(without_host(topic, Some("unit-7")).0, name);
         }
         let names = ["/unit-7//cmd_vel", "/unit-7/", "/unit-7/clock_step"];
-        let s = select(recorded(&names), &[], &[], &[], &removed("unit-7"));
+        let s = select(recorded(&names), &[], &[], &[], Some("unit-7"));
         assert!(s.publish.is_empty(), "{s:?}");
     }
 
@@ -347,30 +310,26 @@ mod tests {
                 .map(|name| name.to_string())
                 .collect();
             let stored = format!("/{topic}");
-            let s = select(recorded(&[&stored]), &[], &[], &released, &removed(first));
+            let s = select(recorded(&[&stored]), &[], &[], &released, Some(first));
             assert!(s.publish.is_empty(), "{s:?}");
             assert_eq!(s.held_back, BTreeSet::from([stored]));
         }
     }
 
     #[test]
-    fn command_topics_behind_the_recorded_hostname_are_held_back() {
-        let hosts = Hosts {
-            removed: Some("unit-8".into()),
-            recorded: Some("unit-7".into()),
+    fn topics_that_get_the_same_name_are_found() {
+        let clash = |names: &[&str]| {
+            let topics = names.iter().map(|n| n.to_string()).collect();
+            name_clash(&topics, "unit-7").map(|(a, b, name)| [a, b, name].map(str::to_owned))
         };
-        let released = COMMAND_TOPICS.map(str::to_string);
-        for topic in COMMAND_TOPICS {
-            let stored = format!("/unit-7/{topic}");
-            let s = select(recorded(&[&stored]), &[], &[], &released, &hosts);
-            assert!(s.publish.is_empty(), "{s:?}");
-            assert_eq!(s.held_back, BTreeSet::from([stored]));
-
-            let other = format!("/unit-8/{topic}");
-            let s = select(recorded(&[&other]), &[], &[], &[], &hosts);
-            assert_eq!(s.held_back, BTreeSet::from([other]));
+        for (names, expected) in [
+            (["/unit-7/imu", "/imu"], ["/imu", "/unit-7/imu", "imu"]),
+            (["/unit-7/imu", "imu"], ["/unit-7/imu", "imu", "imu"]),
+        ] {
+            assert_eq!(clash(&names), Some(expected.map(str::to_owned)));
         }
-        let s = select(recorded(&["/unit-7/imu"]), &[], &[], &[], &hosts);
-        assert_eq!(published(&s), ["unit-7/imu"]);
+        assert_eq!(clash(&["/unit-7/unit-7/imu", "/unit-7/imu"]), None);
+        assert_eq!(clash(&["/unit-7/imu", "/unit-8/imu", "/unit-7"]), None);
+        assert_eq!(clash(&["/imu", "imu"]), None);
     }
 }

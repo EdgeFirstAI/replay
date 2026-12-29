@@ -50,7 +50,7 @@ Topic names and selection:
 
 - The published key of a recorded topic: its name without the leading `/` and without the recorded hostname, which is removed before the filters are applied
 - Include and ignore filters
-- The topics that command the robot, which are published only when released by name. A topic counts as one by its recorded name, or by its name without the hostname in the recording's record or in `--recorded-hostname`
+- The topics that command the robot, which are published only when released by name. A topic counts as one by its recorded name or by its name without the recorded hostname
 - Exclusion of the recorder's `/clock_step` topic
 
 ### metadata.rs

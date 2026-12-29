@@ -115,8 +115,8 @@ pub struct Args {
     pub allow_command_topics: Vec<Option<String>>,
 
     /// Hostname to remove from the start of the recorded topic names, for
-    /// recordings that do not say which host made them. It replaces what the
-    /// recording says
+    /// recordings that do not say which host made them. It is ignored for
+    /// recordings that do
     #[arg(long, env = "RECORDED_HOSTNAME", value_parser = parse_hostname)]
     pub recorded_hostname: Option<String>,
 
