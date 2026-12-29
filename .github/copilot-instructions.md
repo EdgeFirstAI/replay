@@ -189,6 +189,7 @@ src/
 ├── output.rs          # Zenoh put with recorded encoding and time
 ├── image_publish.rs   # Optional HAL RGBA sensor_msgs/Image side channel
 ├── video_decode.rs    # V4L2 H.264 + HAL JPEG decode
+├── video_device.rs    # Search for the V4L2 H.264 decoder
 ├── args.rs            # CLI argument parsing, Zenoh configuration
 ├── services.rs        # System service management for topic conflicts
 ├── services.json      # Topic-to-service mapping

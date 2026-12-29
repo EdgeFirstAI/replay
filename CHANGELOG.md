@@ -28,9 +28,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CameraFrame` tensor `storage_kind` and `dtype` are taken from the HAL vocabulary (`TensorMemory::DmaBuf.code()`, `DType::U8.code()`) instead of literal numbers, and `format` is the HAL wire name from `PixelFormat::as_str()`. The values on the wire are unchanged (`2`, `0`, `"NV12"`/`"YUYV"`) (EDGEAI-2196).
 - Added a direct dependency on `edgefirst-tensor` 0.34.1 (`static` feature only) for the shared tensor vocabulary (EDGEAI-2196).
 - **Breaking:** Minimum supported Rust version is now 1.94, declared as `rust-version` in `Cargo.toml` (EDGEAI-2196).
+- One H.264 decoder is opened before the first loop starts and used for the whole run, instead of one opened during each loop.
+- Decoded pictures are published from the first key frame of each loop on. The recorded video is published in full.
+- When no H.264 decoder can be opened, one error is logged instead of one per video message.
 
 ### Fixed
 
+- Replay finds the H.264 decoder by reading device capabilities and formats only, and names it to libvideostream in `VSL_V4L2_DECODER_DEV` unless it is already set. Buffers are no longer requested on camera devices.
+- Messages are no longer sent late at the start of each loop while the H.264 decoder is opened.
 - Environment variables that are set but empty, such as `CONNECT=""` and `LISTEN=""` in `replay.default`, are treated as not set instead of stopping replay at startup.
 - A message logged before the first one no longer stalls the replay.
 - Messages written to the file late are sent when they are due instead of in a burst. Up to 64 MiB of messages are held to put them in order.

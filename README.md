@@ -120,6 +120,17 @@ These options can also be set through environment variables. [replay.default](re
 - `CAMERA_IMAGE_TOPIC` - Decoded RGBA image topic
 - `RUST_LOG` - Log level
 - `TRACY` - Enable Tracy profiler
+- `VSL_V4L2_DECODER_DEV` - V4L2 device that decodes H.264, for example `/dev/video1`. Found automatically when not set
+
+### Video decoding
+
+When the replayed topics include H.264 video, replay publishes the decoded pictures on `--dma-topic` as well as the recorded video. The decoder is opened before the first loop starts and is used for the whole run.
+
+Replay uses the device named by `VSL_V4L2_DECODER_DEV`. Without it, replay looks through `/dev/video*` for a memory-to-memory device that accepts H.264. It only reads the capabilities of each device, and the formats of memory-to-memory devices. When there is no such device, replay tries the Hantro library. When that fails too, it logs an error and publishes everything except the pictures.
+
+A recording often starts between two key frames. Each loop publishes the recorded video in full, and the pictures from the first key frame on.
+
+No video device is opened when the replayed topics hold no H.264 video, or with `--list`.
 
 ### Topic names
 

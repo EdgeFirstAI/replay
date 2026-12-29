@@ -16,6 +16,7 @@ mod testing;
 mod timeline;
 mod topics;
 mod video_decode;
+mod video_device;
 
 use args::{scrub_empty_env, Args, KEEP};
 use clap::Parser;
@@ -29,7 +30,7 @@ use edgefirst_schemas::{
 use edgefirst_tensor::{DType, PixelFormat, PixelLayout, TensorMemory};
 use image_publish::HalImagePublisher;
 use log::{debug, error, info, warn};
-use mcap::{read::Options, Message, MessageStream, Summary};
+use mcap::{read::Options, Channel, Message, MessageStream, Summary};
 use memmap2::Mmap;
 use output::Output;
 use recorded_host::RecordingHost;
@@ -40,7 +41,9 @@ use services::ServiceHandler;
 use std::os::fd::AsRawFd;
 use std::{
     collections::HashSet,
+    env,
     error::Error,
+    ffi::OsString,
     fs,
     path::Path,
     process,
@@ -54,14 +57,18 @@ use std::{
 use timeline::Timeline;
 use topics::{is_command, without_host, Selection};
 use tracing::{info_span, instrument};
-use tracing_subscriber::{layer::SubscriberExt as _, Layer as _, Registry};
+use tracing_subscriber::{layer::SubscriberExt as _, reload, Layer as _, Registry};
 use tracy_client::{frame_mark, secondary_frame_mark};
 use video_decode::{JpegStream, VideoDecoder};
-use videostream::frame::Frame;
+use video_device::{DecoderDevice, Devices, SystemDevices};
+use videostream::{decoder::CodecBackend, frame::Frame};
 use zenoh::{bytes::Encoding, key_expr::OwnedKeyExpr, time::TimestampId, Session, Wait};
 
 const SCHEMA_DMA_BUFFER: &str = "edgefirst_msgs/msg/DmaBuffer";
 const SCHEMA_CAMERA_FRAME: &str = "edgefirst_msgs/msg/CameraFrame";
+const SCHEMA_COMPRESSED_VIDEO: &str = "foxglove_msgs/msg/CompressedVideo";
+/// Environment variable with the V4L2 device that libvideostream decodes with.
+const DECODER_DEVICE: &str = "VSL_V4L2_DECODER_DEV";
 /// HAL tensor-ABI codes carried (not interpreted) by schemas 4.0, taken
 /// from the HAL vocabulary rather than written out.
 const TENSOR_STORAGE_KIND_DMA_BUF: u32 = TensorMemory::DmaBuf.code();
@@ -231,8 +238,6 @@ fn main() {
 
     let args = Args::parse();
 
-    let _tracy = args.tracy.then(tracy_client::Client::start);
-
     let stdout_log = tracing_subscriber::fmt::layer()
         .pretty()
         .with_filter(args.rust_log);
@@ -242,10 +247,11 @@ fn main() {
         Err(_) => None,
     };
 
-    let tracy = match args.tracy {
-        true => Some(tracing_tracy::TracyLayer::default().with_filter(args.rust_log)),
-        false => None,
-    };
+    let (tracy, tracy_handle) = args
+        .tracy
+        .then(|| reload::Layer::new(None::<tracing_tracy::TracyLayer>))
+        .unzip();
+    let tracy = tracy.map(|layer| layer.with_filter(args.rust_log));
 
     let subscriber = Registry::default()
         .with(stdout_log)
@@ -290,6 +296,20 @@ fn main() {
         return;
     }
 
+    let selection = select_topics(&args, topics, host.as_deref());
+
+    let named = env::var_os(DECODER_DEVICE);
+    let device = decoder_device(&mapped, summary.as_ref(), &selection, named, &SystemDevices);
+    let backend = device.map(use_decoder_device);
+
+    let _tracy = tracy_handle.map(|handle| {
+        let client = tracy_client::Client::start();
+        if let Err(e) = handle.reload(Some(tracing_tracy::TracyLayer::default())) {
+            warn!("Could not trace to Tracy: {e}");
+        }
+        client
+    });
+
     let run = Arc::new(AtomicBool::new(true));
     let run_clone = run.clone();
     ctrlc::set_handler(move || {
@@ -298,8 +318,6 @@ fn main() {
         }
     })
     .expect("Error setting Ctrl-C handler");
-
-    let selection = select_topics(&args, topics, host.as_deref());
 
     if args.system {
         info!("Stopping system services before replay");
@@ -314,7 +332,16 @@ fn main() {
     }
 
     let session = zenoh::open(args.clone()).wait().unwrap();
-    let result = replay(&args, &mapped, summary.as_ref(), &selection, &session, &run);
+    let decoder = backend.and_then(open_decoder);
+    let result = replay(
+        &args,
+        &mapped,
+        summary.as_ref(),
+        &selection,
+        &session,
+        decoder,
+        &run,
+    );
     drop(session);
     if let Err(e) = result {
         error!("Could not replay {:?}: {e}", args.mcap);
@@ -322,8 +349,70 @@ fn main() {
     }
 }
 
+/// Whether a selected topic of the recording holds H.264 video.
+fn has_h264(data: &[u8], summary: Option<&Summary>, selection: &Selection) -> bool {
+    let is_video = |channel: &Channel| {
+        let schema = channel.schema.as_ref();
+        schema.is_some_and(|s| s.name == SCHEMA_COMPRESSED_VIDEO)
+            && selection.publish.contains_key(&channel.topic)
+    };
+    let recorded = summary.filter(|s| !s.channels.is_empty());
+    if recorded.is_some_and(|s| !s.channels.values().any(|c| is_video(c))) {
+        return false;
+    }
+    messages(data).is_ok_and(|messages| {
+        messages
+            .filter(|message| is_video(&message.channel))
+            .any(|message| {
+                FoxgloveCompressedVideo::<&[u8]>::from_cdr(&message.data)
+                    .is_ok_and(|video| video.format() == "h264")
+            })
+    })
+}
+
+/// Chooses the device that decodes the selected topics, or returns `None` when
+/// they hold no H.264 video. `named` is the device named by the environment.
+fn decoder_device(
+    data: &[u8],
+    summary: Option<&Summary>,
+    selection: &Selection,
+    named: Option<OsString>,
+    devices: &impl Devices,
+) -> Option<DecoderDevice> {
+    has_h264(data, summary, selection).then(|| DecoderDevice::choose(named, devices))
+}
+
+/// Names a device that was found in the environment, and returns the backend
+/// to open. No other thread may be running.
+fn use_decoder_device(device: DecoderDevice) -> CodecBackend {
+    match device {
+        DecoderDevice::Named(name) => {
+            info!("Decoding H.264 with {}", name.display());
+            CodecBackend::Auto
+        }
+        DecoderDevice::Found(path) => {
+            info!("Decoding H.264 with {}", path.display());
+            env::set_var(DECODER_DEVICE, path);
+            CodecBackend::Auto
+        }
+        DecoderDevice::Missing => {
+            info!("No V4L2 device decodes H.264, trying the Hantro library");
+            CodecBackend::Hantro
+        }
+    }
+}
+
+fn open_decoder(backend: CodecBackend) -> Option<VideoDecoder> {
+    VideoDecoder::new(backend)
+        .inspect_err(|e| {
+            error!("Could not open video decoder, H.264 is published without pictures: {e}");
+        })
+        .ok()
+}
+
 /// Publishes the selected topics of a recording on `session` until `run` is
-/// cleared, or once with `--one-shot`.
+/// cleared, or once with `--one-shot`. H.264 is decoded with `video_decoder`
+/// from the first key frame of each pass.
 ///
 /// # Errors
 ///
@@ -334,6 +423,7 @@ fn replay(
     summary: Option<&Summary>,
     selection: &Selection,
     session: &Session,
+    mut video_decoder: Option<VideoDecoder>,
     run: &AtomicBool,
 ) -> Result<(), Box<dyn Error>> {
     let published = |topic: &str| selection.publish.contains_key(topic);
@@ -356,10 +446,12 @@ fn replay(
 
     loop {
         info!("Replaying MCAP file {:?}", args.mcap);
+        if let Some(decoder) = &mut video_decoder {
+            decoder.start_pass();
+        }
 
         let mut has_h264 = false;
         let mut first: Option<Start> = None;
-        let mut video_decoder: Option<VideoDecoder> = None;
         let mut jpeg_stream: Option<JpegStream> = None;
         let mut frame_seq = 0u64;
         let mut frame_cdr = Vec::new();
@@ -408,11 +500,11 @@ fn replay(
                 timestamp: output::timestamp(publish_time, timestamp_id),
             };
 
-            if schema == "foxglove_msgs/msg/CompressedVideo" {
+            if schema == SCHEMA_COMPRESSED_VIDEO {
                 has_h264 = true;
                 stream_h264(
                     &message,
-                    &mut video_decoder,
+                    video_decoder.as_mut(),
                     src_pid,
                     &mut frame_seq,
                     &mut frame_cdr,
@@ -481,7 +573,7 @@ impl Start {
 #[allow(clippy::too_many_arguments)]
 fn stream_h264(
     message: &Message,
-    video_decoder: &mut Option<VideoDecoder>,
+    video_decoder: Option<&mut VideoDecoder>,
     src_pid: u32,
     frame_seq: &mut u64,
     frame_cdr: &mut Vec<u8>,
@@ -501,17 +593,9 @@ fn stream_h264(
         return;
     }
 
-    if video_decoder.is_none() {
-        match VideoDecoder::new() {
-            Ok(v) => video_decoder.insert(v),
-            Err(e) => {
-                error!("Could not open video decoder: {:?}", e);
-                return;
-            }
-        };
-    }
-    let video_decoder = video_decoder.as_mut().unwrap();
-
+    let Some(video_decoder) = video_decoder else {
+        return;
+    };
     let frame = match video_decoder.decode_h264_msg(video.data()) {
         Ok(Some(f)) => f,
         Ok(None) => return,
@@ -818,7 +902,7 @@ fn encode_camera_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::topics::COMMAND_TOPICS;
+    use crate::{topics::COMMAND_TOPICS, video_device::tests::Untouched};
 
     #[test]
     fn pixel_stride_bytes_matches_camera() {
@@ -1099,6 +1183,7 @@ mod tests {
             summary.as_ref(),
             &selection,
             &sessions.replay,
+            None,
             &run,
         )
         .unwrap();
@@ -1207,7 +1292,16 @@ mod tests {
             });
             let run = AtomicBool::new(true);
             let session = &sessions.replay;
-            replay(&args, &data, summary.as_ref(), &selection, session, &run).unwrap();
+            replay(
+                &args,
+                &data,
+                summary.as_ref(),
+                &selection,
+                session,
+                None,
+                &run,
+            )
+            .unwrap();
         });
         let arrivals = arrivals.into_inner().unwrap();
         assert_eq!(arrivals.len(), 7);
@@ -1252,7 +1346,7 @@ mod tests {
         let (done, finished) = std::sync::mpsc::channel();
         let ended = std::thread::scope(|scope| {
             scope.spawn(|| {
-                let result = replay(&args, &data, None, &selection, &sessions.replay, &run);
+                let result = replay(&args, &data, None, &selection, &sessions.replay, None, &run);
                 let _ = done.send(result.map_err(|e| e.to_string()));
             });
             let ended = finished.recv_timeout(Duration::from_secs(5));
@@ -1306,6 +1400,7 @@ mod tests {
                     summary.as_ref(),
                     &selection,
                     &sessions.replay,
+                    None,
                     &run,
                 )
                 .unwrap();
@@ -1348,6 +1443,7 @@ mod tests {
                     summary.as_ref(),
                     &selection,
                     &sessions.replay,
+                    None,
                     &run,
                 )
                 .unwrap();
@@ -1434,5 +1530,56 @@ mod tests {
         assert_eq!(offset_between(5, 3), -2);
         assert_eq!(offset_between(0, u64::MAX), i64::MAX);
         assert_eq!(offset_between(u64::MAX, 0), i64::MIN);
+    }
+
+    /// The decoder device chosen for a recording of `/imu` and, with a video
+    /// `format`, `/camera/h264`.
+    fn device_for(
+        format: Option<&str>,
+        options: &[&str],
+        devices: &impl Devices,
+    ) -> Option<DecoderDevice> {
+        let mut recording = Recording::new();
+        recording.json("/imu", T0, "{}");
+        if let Some(format) = format {
+            recording.video("/camera/h264", T0, format);
+        }
+        let data = recording.finish();
+        let summary = Summary::read(&data).unwrap();
+        let chosen = [summary.as_ref(), None].map(|summary| {
+            let selection = select_topics(&args(options), get_topics(&data, summary), None);
+            decoder_device(&data, summary, &selection, None, devices)
+        });
+        let [with_summary, without_summary] = chosen;
+        assert_eq!(with_summary, without_summary);
+        with_summary
+    }
+
+    #[test]
+    fn no_video_device_is_touched_without_selected_h264() {
+        for (format, options) in [
+            (None, &[][..]),
+            (Some("h265"), &[]),
+            (Some("h264"), &["--ignore-topics", "camera/**"]),
+            (Some("h264"), &["--topics", "imu"]),
+        ] {
+            assert_eq!(device_for(format, options, &Untouched), None);
+        }
+    }
+
+    #[test]
+    fn a_device_is_chosen_for_selected_h264() {
+        struct NoDevices;
+        impl Devices for NoDevices {
+            type Node = fs::File;
+            fn paths(&self) -> Vec<std::path::PathBuf> {
+                vec![]
+            }
+            fn open(&self, _: &Path) -> std::io::Result<fs::File> {
+                unreachable!()
+            }
+        }
+        let device = device_for(Some("h264"), &[], &NoDevices);
+        assert_eq!(device, Some(DecoderDevice::Missing));
     }
 }

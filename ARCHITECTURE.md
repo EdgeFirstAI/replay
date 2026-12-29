@@ -89,8 +89,19 @@ Publishes samples with the recorded encoding and publish time.
 H.264 and JPEG decoding:
 
 - Hardware V4L2 mem2mem decoder via videostream (`Decoder::create_ex`)
+- One decoder for the whole run, opened before the clock of the first loop starts
+- At the start of each loop, input that was not decoded is dropped, and nothing is decoded until a message with a sequence parameter set or an IDR slice
 - Transient OUTPUT-queue backpressure retries
 - JPEG decode through `edgefirst-codec` into a pre-allocated NV12 dma-buf ring
+
+### video_device.rs
+
+Finds the device that decodes H.264, before any other thread is started, and names it to libvideostream in `VSL_V4L2_DECODER_DEV`:
+
+- A device already named there is used without a search
+- `VIDIOC_QUERYCAP` is sent to each `/dev/video*` device in numeric order, and `VIDIOC_ENUM_FMT` only to memory-to-memory devices. No other request is made
+- Without such a device, the Hantro backend is opened by name, which does not search the video devices
+- There is no search when no selected topic holds H.264 video
 
 ### image_publish.rs
 

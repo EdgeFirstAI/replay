@@ -3,6 +3,7 @@
 
 //! Synthetic recordings and loopback Zenoh sessions for the tests.
 
+use edgefirst_schemas::foxglove_msgs::FoxgloveCompressedVideo;
 use mcap::{
     records::{MessageHeader, Metadata},
     Channel, Schema, WriteOptions, Writer,
@@ -59,6 +60,24 @@ impl Recording {
             .add_channel(0, topic, "json", &BTreeMap::new())
             .unwrap();
         self.message(id, log_time, log_time, text.as_bytes());
+    }
+
+    /// A `CompressedVideo` message without video data.
+    pub fn video(&mut self, topic: &str, log_time: u64, format: &str) {
+        let schema = self
+            .out
+            .add_schema("foxglove_msgs/msg/CompressedVideo", "ros2msg", b"")
+            .unwrap();
+        let id = self
+            .out
+            .add_channel(schema, topic, "cdr", &BTreeMap::new())
+            .unwrap();
+        let mut data = Vec::new();
+        FoxgloveCompressedVideo::builder()
+            .format(format)
+            .encode_into_vec(&mut data)
+            .unwrap();
+        self.message(id, log_time, log_time, &data);
     }
 
     /// A CDR channel whose messages hold a header with a stamp.
