@@ -116,7 +116,7 @@ impl<'a> Timeline<'a> {
         summary: Option<&'a Summary>,
         published: &'a dyn Fn(&str) -> bool,
     ) -> McapResult<Self> {
-        let steps = clock_steps(data, summary)?;
+        let steps = clock_steps(data, summary);
         let source = Source {
             data,
             summary: summary.filter(|s| indexes_are_complete(data, s)),
@@ -550,12 +550,16 @@ fn streamed_entries<'a>(
 }
 
 /// Clock steps in file order.
-fn clock_steps(data: &[u8], summary: Option<&Summary>) -> McapResult<Vec<ClockStep>> {
-    let records = metadata::read(data, summary, CLOCK_STEP_METADATA)?;
-    Ok(records
-        .iter()
-        .filter_map(ClockStep::from_metadata)
-        .collect())
+fn clock_steps(data: &[u8], summary: Option<&Summary>) -> Vec<ClockStep> {
+    metadata::read(data, summary, CLOCK_STEP_METADATA)
+        .into_iter()
+        .filter_map(|record| {
+            record
+                .inspect_err(|e| warn!("Ignoring unreadable clock_step record: {e}"))
+                .ok()
+        })
+        .filter_map(|record| ClockStep::from_metadata(&record))
+        .collect()
 }
 
 #[cfg(test)]
@@ -895,7 +899,7 @@ mod tests {
         let summary = Summary::read(&data).unwrap().unwrap();
         assert!(indexes_are_complete(&data, &summary));
         assert_eq!(indexed_entries(&data, &summary, &|_| true).count(), 8);
-        assert_eq!(clock_steps(&data, Some(&summary)).unwrap().len(), 1);
+        assert_eq!(clock_steps(&data, Some(&summary)).len(), 1);
         let t = Timeline::read(&data, Some(&summary), &|_| true).unwrap();
         assert_eq!(status_offsets(&t), STEPPED.map(|s| s * SEC));
     }

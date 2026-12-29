@@ -52,7 +52,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use timeline::Timeline;
-use topics::{without_host, Selection, COMMAND_TOPICS};
+use topics::{is_command, without_host, Hosts, Selection};
 use tracing::{info_span, instrument};
 use tracing_subscriber::{layer::SubscriberExt as _, Layer as _, Registry};
 use tracy_client::{frame_mark, secondary_frame_mark};
@@ -106,44 +106,63 @@ fn messages(data: &[u8]) -> mcap::McapResult<impl Iterator<Item = Message<'stati
     }))
 }
 
-/// Returns the hostname to remove from the recorded `topics` and logs what is
-/// done with them.
+/// Returns the hostnames that the recorded `topics` start with, and logs what
+/// is done with them.
 ///
 /// # Errors
 ///
 /// When the option does not name it and the recording's own record of its host
 /// cannot be used.
-fn hostname_to_remove(
+fn recorded_hosts(
     args: &Args,
     data: &[u8],
     summary: Option<&Summary>,
     topics: &HashSet<String>,
     services: &ServiceHandler,
-) -> Result<Option<String>, String> {
+) -> Result<Hosts, String> {
     let recorded = RecordingHost::read(data, summary);
-    let host = if let Some(host) = &args.recorded_hostname {
+    let hosts = if let Some(host) = &args.recorded_hostname {
+        let mut hosts = Hosts {
+            removed: Some(host.clone()),
+            recorded: None,
+        };
         match recorded {
             Ok(None) => {}
-            Ok(Some(recorded)) => info!(
-                "Using --recorded-hostname {host} instead of the recording's own record, \
-                 which names {}",
-                recorded.hostname
-            ),
+            Ok(Some(recorded)) => {
+                hosts.recorded = recorded.prefix;
+                if hosts.recorded != hosts.removed {
+                    let commands = topics
+                        .iter()
+                        .filter(|t| !is_command(hosts.name(t)))
+                        .filter(|t| is_command(without_host(t, hosts.recorded.as_deref()).0))
+                        .count();
+                    warn!(
+                        "Using --recorded-hostname {host}, but the recording was made on {} \
+                         and says that its topics start with {}. {commands} topics are held \
+                         back because of what the recording says",
+                        recorded.hostname,
+                        hosts.recorded.as_deref().unwrap_or("no hostname")
+                    );
+                }
+            }
             Err(e) => warn!("Using --recorded-hostname {host}, because {e}"),
         }
-        host.clone()
+        hosts
     } else if let Some(recorded) = recorded? {
         let hostname = recorded.hostname;
-        let Some(prefix) = recorded.prefix else {
+        if recorded.prefix.is_none() {
             info!("Recorded on {hostname}, topics are stored without the hostname");
-            return Ok(None);
-        };
-        prefix
+            return Ok(Hosts::default());
+        }
+        Hosts {
+            removed: recorded.prefix.clone(),
+            recorded: recorded.prefix,
+        }
     } else {
         if let Some(name) = recorded_host::shared_segment(topics, |s| services.is_known(s)) {
             let commands = topics
                 .iter()
-                .filter(|t| COMMAND_TOPICS.contains(&without_host(t, Some(name)).0))
+                .filter(|t| is_command(without_host(t, Some(name)).0))
                 .count();
             warn!(
                 "The recording does not say which host made it, and all topics start with \
@@ -153,27 +172,26 @@ fn hostname_to_remove(
                 topics.len()
             );
         }
-        return Ok(None);
+        return Ok(Hosts::default());
     };
-    let removed = topics
-        .iter()
-        .filter(|t| without_host(t, Some(&host)).1)
-        .count();
+    let host = hosts.removed.as_deref();
+    let removed = topics.iter().filter(|t| without_host(t, host).1).count();
     let kept = topics.len() - removed;
     let message = format!(
-        "Removed the recorded hostname {host} from {removed} topics, \
-         {kept} do not start with it"
+        "Removed the recorded hostname {} from {removed} topics, \
+         {kept} do not start with it",
+        host.unwrap_or_default()
     );
     if removed == 0 {
         warn!("{message}");
     } else {
         info!("{message}");
     }
-    Ok(Some(host))
+    Ok(hosts)
 }
 
-/// Selects the topics to publish. `host` is removed from the recorded names.
-fn select_topics(args: &Args, recorded: HashSet<String>, host: Option<&str>) -> Selection {
+/// Selects the topics to publish.
+fn select_topics(args: &Args, recorded: HashSet<String>, hosts: &Hosts) -> Selection {
     let include: Vec<OwnedKeyExpr> = args.topics.iter().flatten().cloned().collect();
     let ignore: Vec<OwnedKeyExpr> = args.ignore_topics.iter().flatten().cloned().collect();
     let released: Vec<String> = args
@@ -192,7 +210,7 @@ fn select_topics(args: &Args, recorded: HashSet<String>, host: Option<&str>) -> 
         );
     }
 
-    let selection = topics::select(recorded, &include, &ignore, &released, host);
+    let selection = topics::select(recorded, &include, &ignore, &released, hosts);
     for topic in &selection.held_back {
         info!("Holding back {topic}, which commands the robot");
     }
@@ -256,15 +274,13 @@ fn main() {
     let topics = get_topics(&mapped, summary.as_ref());
 
     let service_handler = ServiceHandler::new();
-    let host = match hostname_to_remove(&args, &mapped, summary.as_ref(), &topics, &service_handler)
-    {
-        Ok(host) => host,
+    let hosts = match recorded_hosts(&args, &mapped, summary.as_ref(), &topics, &service_handler) {
+        Ok(hosts) => hosts,
         Err(e) => {
             error!("Could not replay {:?}: {e}", args.mcap);
             process::exit(1);
         }
     };
-    let host = host.as_deref();
 
     if args.list {
         if topics.is_empty() {
@@ -272,7 +288,7 @@ fn main() {
             return;
         }
         for t in topics {
-            match without_host(&t, host) {
+            match without_host(&t, hosts.removed.as_deref()) {
                 (name, true) => println!("/{name}"),
                 _ => println!("{t}"),
             }
@@ -289,7 +305,7 @@ fn main() {
     })
     .expect("Error setting Ctrl-C handler");
 
-    let selection = select_topics(&args, topics, host);
+    let selection = select_topics(&args, topics, &hosts);
 
     if args.system {
         info!("Stopping system services before replay");
@@ -808,6 +824,7 @@ fn encode_camera_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::topics::COMMAND_TOPICS;
 
     #[test]
     fn pixel_stride_bytes_matches_camera() {
@@ -943,12 +960,12 @@ mod tests {
 
     type Logged = Vec<(log::Level, String)>;
 
-    /// The hostname to remove from a recording, and what is logged about it.
+    /// The hostnames of a recording, and what is logged about it.
     fn removal(
         topics: &[&str],
         record: Option<Metadata>,
         options: &[&str],
-    ) -> (Result<Option<String>, String>, Logged) {
+    ) -> (Result<Hosts, String>, Logged) {
         let mut recording = Recording::new();
         if let Some(record) = record {
             recording.metadata(record);
@@ -959,11 +976,11 @@ mod tests {
         let data = recording.finish();
         let topics = get_topics(&data, None);
         let services = ServiceHandler::new();
-        let mut host = Ok(None);
+        let mut hosts = Ok(Hosts::default());
         let logged = logged(|| {
-            host = hostname_to_remove(&args(options), &data, None, &topics, &services);
+            hosts = recorded_hosts(&args(options), &data, None, &topics, &services);
         });
-        (host, logged)
+        (hosts, logged)
     }
 
     const BEHIND: [&str; 4] = [
@@ -975,8 +992,8 @@ mod tests {
 
     #[test]
     fn a_recording_that_does_not_name_its_host_is_only_reported() {
-        let (host, logged) = removal(&BEHIND, None, &[]);
-        assert_eq!(host, Ok(None));
+        let (hosts, logged) = removal(&BEHIND, None, &[]);
+        assert_eq!(hosts, Ok(Hosts::default()));
         let [(log::Level::Warn, message)] = &logged[..] else {
             panic!("{logged:?}");
         };
@@ -991,15 +1008,15 @@ mod tests {
             &["/costmap/map", "/costmap/pose"],
             &["/cmd_vel"],
         ] {
-            assert_eq!(removal(topics, None, &[]), (Ok(None), vec![]));
+            assert_eq!(removal(topics, None, &[]), (Ok(Hosts::default()), vec![]));
         }
     }
 
     #[test]
     fn a_recording_without_a_prefix_is_kept_and_its_host_logged() {
         let record = Some(recording_host("unit-7", ""));
-        let (host, logged) = removal(&BEHIND, record, &[]);
-        assert_eq!(host, Ok(None));
+        let (hosts, logged) = removal(&BEHIND, record, &[]);
+        assert_eq!(hosts, Ok(Hosts::default()));
         let [(log::Level::Info, message)] = &logged[..] else {
             panic!("{logged:?}");
         };
@@ -1012,8 +1029,8 @@ mod tests {
         let record = Some(recording_host("unit-7", "/unit-7"));
         let option = ["--recorded-hostname", "unit-7"];
         for (record, options) in [(record, &[][..]), (None, &option)] {
-            let (host, logged) = removal(&topics, record, options);
-            assert_eq!(host, Ok(Some("unit-7".into())));
+            let (hosts, logged) = removal(&topics, record, options);
+            assert_eq!(hosts.unwrap().removed.as_deref(), Some("unit-7"));
             let [(log::Level::Info, message)] = &logged[..] else {
                 panic!("{logged:?}");
             };
@@ -1027,17 +1044,32 @@ mod tests {
     }
 
     #[test]
-    fn the_log_says_that_the_option_replaces_the_record() {
-        let record = Some(recording_host("unit-8", ""));
-        let (host, logged) = removal(&BEHIND, record, &["--recorded-hostname", "unit-7"]);
-        assert_eq!(host, Ok(Some("unit-7".into())));
-        assert!(logged[0].1.contains("instead of") && logged[0].1.contains("unit-8"));
+    fn an_option_that_disagrees_with_the_record_is_a_warning() {
+        let option = |host| ["--recorded-hostname", host];
+        let commands = ["/controller/stop", "/controller/status", "/cmd_vel"];
+        for (topics, prefix, host, held) in [
+            (&BEHIND[..], "/unit-7", "unit-8", 2),
+            (&commands, "", "controller", 1),
+            (&commands, "", "unit-8", 0),
+        ] {
+            let record = Some(recording_host("unit-7", prefix));
+            let (hosts, logged) = removal(topics, record, &option(host));
+            assert_eq!(hosts.unwrap().removed.as_deref(), Some(host));
+            let (level, message) = &logged[0];
+            assert_eq!(*level, log::Level::Warn);
+            assert!(message.contains("made on unit-7"), "{message}");
+            let count = format!("{held} topics are held back");
+            assert!(message.contains(&count), "{message}");
+        }
+        let record = Some(recording_host("unit-7", "/unit-7"));
+        let (_, logged) = removal(&BEHIND, record, &option("unit-7"));
+        assert!(logged.iter().all(|(level, _)| *level == log::Level::Info));
     }
 
     #[test]
     fn an_unusable_record_is_an_error() {
-        let (host, _) = removal(&BEHIND, Some(recording_host("unit-7", "unit-7")), &[]);
-        assert!(host.unwrap_err().contains("topic_prefix"));
+        let (hosts, _) = removal(&BEHIND, Some(recording_host("unit-7", "unit-7")), &[]);
+        assert!(hosts.unwrap_err().contains("topic_prefix"));
     }
 
     /// Replays `data` and returns what a session without a namespace received,
@@ -1049,8 +1081,8 @@ mod tests {
         let summary = Summary::read(data).ok().flatten();
         let topics = get_topics(data, summary.as_ref());
         let services = ServiceHandler::new();
-        let host = hostname_to_remove(&args, data, summary.as_ref(), &topics, &services).unwrap();
-        let selection = select_topics(&args, topics, host.as_deref());
+        let hosts = recorded_hosts(&args, data, summary.as_ref(), &topics, &services).unwrap();
+        let selection = select_topics(&args, topics, &hosts);
         let run = AtomicBool::new(true);
         let start = Instant::now();
         replay(
@@ -1157,7 +1189,11 @@ mod tests {
         let subscriber = sessions.observe();
         let args = args(&["--one-shot"]);
         let summary = Summary::read(&data).unwrap();
-        let selection = select_topics(&args, get_topics(&data, summary.as_ref()), None);
+        let selection = select_topics(
+            &args,
+            get_topics(&data, summary.as_ref()),
+            &Hosts::default(),
+        );
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 while let Ok(Some(sample)) = subscriber.recv_timeout(Duration::from_secs(2)) {
@@ -1207,7 +1243,7 @@ mod tests {
         let data = recording.finish();
         let sessions = Loopback::open();
         let args = args(&[]);
-        let selection = select_topics(&args, get_topics(&data, None), None);
+        let selection = select_topics(&args, get_topics(&data, None), &Hosts::default());
         let run = AtomicBool::new(true);
         let (done, finished) = std::sync::mpsc::channel();
         let ended = std::thread::scope(|scope| {
@@ -1256,7 +1292,11 @@ mod tests {
         let subscriber = sessions.observe();
         let args = args(&["--restamp"]);
         let summary = Summary::read(&data).unwrap();
-        let selection = select_topics(&args, get_topics(&data, summary.as_ref()), None);
+        let selection = select_topics(
+            &args,
+            get_topics(&data, summary.as_ref()),
+            &Hosts::default(),
+        );
         let run = AtomicBool::new(true);
         let samples: Vec<(Sample, u64)> = std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -1298,7 +1338,7 @@ mod tests {
         let subscriber = sessions.observe();
         let args = args(options);
         let summary = Summary::read(data).unwrap();
-        let selection = select_topics(&args, get_topics(data, summary.as_ref()), None);
+        let selection = select_topics(&args, get_topics(data, summary.as_ref()), &Hosts::default());
         let run = AtomicBool::new(true);
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -1336,13 +1376,13 @@ mod tests {
             select_topics(
                 &args(&["--allow-command-topics", "cmd_vel"]),
                 recorded(),
-                None,
+                &Hosts::default(),
             );
         });
         assert_eq!(logged.len(), 1, "{logged:?}");
         assert!(logged[0].contains("can move the robot") && logged[0].contains("cmd_vel"));
         let logged = warnings(|| {
-            select_topics(&args(&[]), recorded(), None);
+            select_topics(&args(&[]), recorded(), &Hosts::default());
         });
         assert!(logged.is_empty(), "{logged:?}");
     }

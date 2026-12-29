@@ -143,10 +143,12 @@ edgefirst-replay drive.mcap --recorded-hostname verdin-imx8mp-12345678
 ```
 
 - The name is compared exactly, including upper and lower case. Topics that do not start with it are published as stored.
-- The option is used instead of the record when the file has one.
-- The hostname is removed first. The topic filters, the topics that command the robot and `--system` all use the name without it, and `--list` prints it that way.
+- The option is used instead of the record when the file has one. A warning is logged when they disagree, for example because `RECORDED_HOSTNAME` is still set for another recording.
+- The hostname is removed first. The topic filters and `--system` use the name without it, and `--list` prints it that way.
+- A topic that commands the robot is held back by its recorded name, by its name without the hostname in the record, and by its name without the one in the option. A wrong `--recorded-hostname` therefore does not release a command: with `--recorded-hostname controller`, `/controller/stop` is held back although it would be published as `stop`.
+- `--allow-command-topics` takes the name without the hostname: `cmd_vel` releases `/<host>/cmd_vel`. A topic that is held back only because of one of its other names cannot be released. Correct or leave out `--recorded-hostname` instead.
 - Until the hostname is removed, `/<host>/cmd_vel` is not held back. It is published as `<hostname>/<host>/cmd_vel`. The warning says how many topics would be held back.
-- A record that is malformed, or several that differ, stop replay with status 1 before anything is published, unless the option is given.
+- A record that is damaged or malformed, or several that differ, stop replay and `--list` with status 1, unless the option is given. A file that was cut off, for example by a power loss, is replayed as far as it goes.
 
 ### Topics that command the robot
 

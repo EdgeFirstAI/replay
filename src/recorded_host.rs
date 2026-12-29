@@ -4,7 +4,7 @@
 //! Host that made a recording, and its name in front of the recorded topics.
 
 use crate::{metadata, topics::relative};
-use mcap::{records::Metadata, Summary};
+use mcap::{records::Metadata, McapResult, Summary};
 use std::collections::HashSet;
 
 /// Name of the MCAP Metadata record that describes the recording host.
@@ -23,10 +23,12 @@ impl RecordingHost {
     ///
     /// # Errors
     ///
-    /// When the file cannot be read, or its records are malformed or differ.
+    /// When its records cannot be read, are malformed or differ.
     pub fn read(data: &[u8], summary: Option<&Summary>) -> Result<Option<Self>, String> {
         let records = metadata::read(data, summary, RECORDING_HOST_METADATA)
-            .map_err(|e| format!("could not read the metadata: {e}"))?;
+            .into_iter()
+            .collect::<McapResult<Vec<_>>>()
+            .map_err(|e| format!("the {RECORDING_HOST_METADATA} record could not be read: {e}"))?;
         let mut host = None;
         for record in &records {
             let read = Self::from_metadata(record)?;
@@ -51,6 +53,11 @@ impl RecordingHost {
                 .ok_or_else(|| format!("the {RECORDING_HOST_METADATA} record has no {key}"))
         };
         let hostname = value("hostname")?.clone();
+        if hostname.is_empty() {
+            return Err(format!(
+                "the {RECORDING_HOST_METADATA} record has an empty hostname"
+            ));
+        }
         let topic_prefix = value("topic_prefix")?;
         let prefix = match topic_prefix.strip_prefix('/') {
             None if topic_prefix.is_empty() => None,
@@ -164,6 +171,8 @@ mod tests {
             let error = read(&[recording_host("unit-7", prefix)]).unwrap_err();
             assert!(error.contains("does not match"), "{prefix}: {error}");
         }
+        let error = read(&[recording_host("", "")]).unwrap_err();
+        assert!(error.contains("empty hostname"), "{error}");
         for key in ["hostname", "topic_prefix"] {
             let mut record = recording_host("unit-7", "");
             record.metadata.remove(key);
