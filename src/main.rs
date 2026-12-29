@@ -273,12 +273,6 @@ fn replay(
                 return Ok(());
             }
 
-            let start = first.get_or_insert_with(|| Start::now(index, message.log_time));
-            let due = Duration::from_nanos(timeline.offset(start.index, index));
-            let due = Duration::try_from_secs_f64(due.as_secs_f64() / args.replay_speed)
-                .unwrap_or(Duration::MAX);
-            sleep(due.saturating_sub(start.instant.elapsed()));
-
             let schema = match &message.channel.schema {
                 Some(v) => v.name.clone(),
                 None => "".to_string(),
@@ -288,6 +282,12 @@ fn replay(
                 // Recorded DMA/CameraFrame handles are process-local and stale.
                 continue;
             }
+
+            let start = first.get_or_insert_with(|| Start::now(index, message.log_time));
+            let due = Duration::from_nanos(timeline.offset(start.index, index));
+            let due = Duration::try_from_secs_f64(due.as_secs_f64() / args.replay_speed)
+                .unwrap_or(Duration::MAX);
+            sleep(due.saturating_sub(start.instant.elapsed()));
 
             let mut publish_time = match message.publish_time {
                 0 => message.log_time,
@@ -346,6 +346,10 @@ fn replay(
             args.tracy.then(frame_mark);
         }
 
+        if first.is_none() {
+            warn!("There are no messages to publish");
+            return Ok(());
+        }
         if args.one_shot || !run.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -957,6 +961,18 @@ mod tests {
             assert!(elapsed >= Duration::from_millis(450), "{elapsed:?}");
             assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
         }
+    }
+
+    #[test]
+    fn a_loop_ends_when_there_is_nothing_to_send() {
+        let mut recording = Recording::new();
+        recording.json("/cmd_vel", T0, "{}");
+        let data = recording.finish();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            done.send(received(&data, &[]).0.len()).unwrap();
+        });
+        assert_eq!(finished.recv_timeout(Duration::from_secs(15)), Ok(0));
     }
 
     #[test]

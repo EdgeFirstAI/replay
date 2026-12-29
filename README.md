@@ -191,7 +191,7 @@ What `--restamp` shifts in a message:
 
 ### System services
 
-`--system` stops the services that publish the replayed topics before the replay starts: camera, radarpub, imu, navsat, lidarpub, fusion, model, costmap, planner, controller, odometry and local_time. Both unit names are covered, for example `camera` and `edgefirst-camera`. Topics that are ignored or held back do not stop a service. Units that are not installed or not running are skipped. If a unit cannot be stopped, for example without root privileges, replay logs an error that names it and exits with status 1 before publishing anything; units stopped until then stay stopped. The services are not started again afterwards. The robot bridge is not stopped.
+`--system` stops the services that publish the replayed topics before the replay starts: camera, radarpub, imu, navsat, lidarpub, fusion, model, costmap, planner, controller, odometry and local_time. Both unit names are covered, for example `camera` and `edgefirst-camera`. Topics that are ignored or held back do not stop a service. Units that are not installed or not running are skipped. If a unit cannot be stopped, for example without root privileges, replay logs an error that names it and exits with status 1 before publishing anything; units stopped until then stay stopped. A program that starts replay as a systemd service has to check that the service is still running afterwards, because the start itself succeeds. The services are not started again afterwards. The robot bridge is not stopped.
 
 ## Architecture
 

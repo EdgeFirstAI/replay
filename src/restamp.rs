@@ -16,7 +16,7 @@ const MAX_ARRAY: usize = 1 << 20;
 /// Most strings, times and nested messages walked in one message.
 const MAX_ELEMENTS: usize = 1 << 20;
 
-/// Most types open at once while a definition is read, the message included.
+/// Most types nested in one another, the message included.
 const MAX_DEPTH: usize = 32;
 
 /// Fields of the type `builtin_interfaces/Time` that hold a duration, an
@@ -105,6 +105,8 @@ struct Type {
     /// Fewest bytes a value is encoded in, at least 1.
     min_size: usize,
     has_time: bool,
+    /// Most types nested in one another, this one included.
+    depth: usize,
 }
 
 /// Fields of a message type and of the types it contains.
@@ -125,6 +127,15 @@ impl Layout {
     }
 
     fn parse(name: &str, definition: &str) -> Option<Self> {
+        if short_name(name) == "builtin_interfaces/Time" {
+            return Some(Self {
+                types: Vec::new(),
+                root: vec![Field {
+                    kind: Kind::Time,
+                    count: Count::Fixed(1),
+                }],
+            });
+        }
         let definitions = Definitions::split(name, definition);
         if definitions.is_empty(&short_name(name)) {
             return None;
@@ -380,10 +391,22 @@ impl Builder<'_> {
             total.saturating_add(size)
         });
         let has_time = fields.iter().any(|f| has_time(&self.types, f.kind));
+        let depth = 1 + fields
+            .iter()
+            .map(|field| match field.kind {
+                Kind::Struct(id) => self.types[id].depth,
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0);
+        if depth > MAX_DEPTH {
+            return None;
+        }
         self.types.push(Type {
             fields,
             min_size,
             has_time,
+            depth,
         });
         self.ids.insert(name.to_owned(), id);
         Some(id)
@@ -802,6 +825,34 @@ mod tests {
             assert!(parse(MAX_DEPTH).is_none());
             assert!(parse(50_000).is_none());
         });
+    }
+
+    #[test]
+    fn nesting_through_types_read_before_is_limited() {
+        let definition = |levels: usize| {
+            let fields: String = (1..=levels).map(|n| format!("T{n}[] a{n}\n")).collect();
+            let types: String = (2..=levels)
+                .map(|n| format!("===\nMSG: a_msgs/T{n}\nT{}[] a\n", n - 1))
+                .collect();
+            format!("{fields}{LEAF_TIME}\n===\nMSG: a_msgs/T1\nuint8 a\n{types}")
+        };
+        assert!(Layout::parse("a_msgs/msg/A", &definition(MAX_DEPTH - 1)).is_some());
+        assert!(Layout::parse("a_msgs/msg/A", &definition(MAX_DEPTH)).is_none());
+        assert!(Layout::parse("a_msgs/msg/A", &definition(5000)).is_none());
+    }
+
+    #[test]
+    fn a_message_that_is_a_time_is_shifted() {
+        let definition = "int32 sec\nuint32 nanosec\n";
+        assert_eq!(
+            shifted(
+                "builtin_interfaces/msg/Time",
+                definition,
+                Cdr::new().u32(1).u32(5).0,
+                86_400 * SECOND
+            ),
+            Cdr::new().u32(86_401).u32(5).0
+        );
     }
 
     #[test]
