@@ -9,10 +9,11 @@ use mcap::{
 };
 use std::{
     borrow::Cow,
+    cell::RefCell,
     collections::BTreeMap,
     io::Cursor,
     net::TcpListener,
-    sync::Arc,
+    sync::{Arc, Once},
     time::{Duration, Instant},
 };
 use zenoh::{
@@ -118,11 +119,20 @@ pub fn clock_step_metadata(before: u64, step: i64) -> Metadata {
 }
 
 pub fn channel(topic: &str, schema: &str, definition: &str) -> Channel<'static> {
+    channel_with_schema_id(1, topic, schema, definition)
+}
+
+pub fn channel_with_schema_id(
+    id: u16,
+    topic: &str,
+    schema: &str,
+    definition: &str,
+) -> Channel<'static> {
     Channel {
         id: 1,
         topic: topic.into(),
         schema: Some(Arc::new(Schema {
-            id: 1,
+            id,
             name: schema.into(),
             encoding: "ros2msg".into(),
             data: Cow::Owned(definition.as_bytes().to_vec()),
@@ -130,6 +140,38 @@ pub fn channel(topic: &str, schema: &str, definition: &str) -> Channel<'static> 
         message_encoding: "cdr".into(),
         metadata: BTreeMap::new(),
     }
+}
+
+thread_local! {
+    static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+struct WarningLog;
+
+impl log::Log for WarningLog {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() == log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            WARNINGS.with_borrow_mut(|w| w.push(record.args().to_string()));
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// Runs `check` and returns the warnings logged on this thread meanwhile.
+pub fn warnings(check: impl FnOnce()) -> Vec<String> {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        log::set_logger(&WarningLog).unwrap();
+        log::set_max_level(log::LevelFilter::Warn);
+    });
+    WARNINGS.take();
+    check();
+    WARNINGS.take()
 }
 
 /// Two sessions connected over the loopback interface only.

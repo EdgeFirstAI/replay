@@ -170,7 +170,14 @@ Messages are sent with the gaps they were recorded with, divided by `--replay-sp
 
 Each sample carries the recorded publish time as its Zenoh timestamp, so recording a replay keeps the original acquisition times.
 
-With `--restamp`, every time in the CDR messages and every sample timestamp is shifted by one amount, which makes the first published message current and keeps the gaps between stamps. Times that are zero stay zero, and JSON messages are unchanged. Each loop uses a new amount. With a `--replay-speed` other than 1, stamps drift from the current time as the loop goes on, because their gaps are not scaled.
+With `--restamp`, every time in the CDR messages and every sample timestamp is shifted by one amount, which makes the first published message current and keeps the gaps between stamps. Each loop uses a new amount. With a `--replay-speed` other than 1, stamps drift from the current time as the loop goes on, because their gaps are not scaled.
+
+What `--restamp` shifts in a message:
+
+- Shifted: every `builtin_interfaces/Time` field in the definition recorded with the topic, at any depth. That is the stamp in each header, and also fields such as `reset_stamp`, `map_stamp` and `map_load_time`.
+- Not shifted: times that are zero, `builtin_interfaces/Duration` fields, `time` in `edgefirst_msgs/LocalTime`, `time_ref` in `sensor_msgs/TimeReference`, and `input_timestamp`, `model_time` and `output_time` in `edgefirst_msgs/Detect`, which hold a duration, an offset or the time of another clock.
+- JSON messages are not changed.
+- A message whose definition is missing or cannot be read, or that does not fit its definition, is published with its recorded times. A warning is logged once for the schema or the topic.
 
 ### System services
 

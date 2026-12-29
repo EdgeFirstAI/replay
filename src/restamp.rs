@@ -19,35 +19,50 @@ const MAX_ELEMENTS: usize = 1 << 20;
 /// Most types open at once while a definition is read, the message included.
 const MAX_DEPTH: usize = 32;
 
+/// Fields of the type `builtin_interfaces/Time` that hold a duration, an
+/// offset from a date or the time of another clock, by message type and name.
+const OTHER_TIMES: [(&str, &str); 5] = [
+    ("edgefirst_msgs/Detect", "input_timestamp"),
+    ("edgefirst_msgs/Detect", "model_time"),
+    ("edgefirst_msgs/Detect", "output_time"),
+    ("edgefirst_msgs/LocalTime", "time"),
+    ("sensor_msgs/TimeReference", "time_ref"),
+];
+
 /// Shifts the times of messages, keeping the layout of each schema.
 #[derive(Default)]
 pub struct Restamper {
-    layouts: HashMap<String, Option<Layout>>,
-    /// Topics with a message that did not match its layout.
+    /// Layouts by the id of the schema in the file.
+    layouts: HashMap<u16, Option<Layout>>,
+    /// Topics with a message that could not be shifted.
     reported: HashSet<String>,
 }
 
 impl Restamper {
     /// Adds `offset` nanoseconds to every `builtin_interfaces/Time` in a
-    /// message of `channel`, except those that are zero. Messages that are
-    /// not CDR are left alone. So are those whose layout is unknown, with one
-    /// warning per schema, and those that do not match their layout, with one
-    /// warning per topic.
+    /// message of `channel`, except those that are zero or in
+    /// [`OTHER_TIMES`]. Messages that are not CDR are left alone. So are those
+    /// whose layout is unknown, with one warning per schema, and those that
+    /// have no schema or do not match their layout, with one warning per
+    /// topic. The channels of all calls come from one file.
     pub fn shift(&mut self, channel: &Channel, data: &mut [u8], offset: i64) {
         if channel.message_encoding != "cdr" {
             return;
         }
         let Some(schema) = &channel.schema else {
+            if self.reported.insert(channel.topic.clone()) {
+                warn!("Times on {} are not shifted: no schema", channel.topic);
+            }
             return;
         };
-        if !self.layouts.contains_key(&schema.name) {
+        let layout = self.layouts.entry(schema.id).or_insert_with(|| {
             let layout = Layout::of(schema);
             if layout.is_none() {
                 warn!("Times in {} are not shifted: unknown layout", schema.name);
             }
-            self.layouts.insert(schema.name.clone(), layout);
-        }
-        let Some(Some(layout)) = self.layouts.get(&schema.name) else {
+            layout
+        });
+        let Some(layout) = layout else {
             return;
         };
         if layout.shift(data, offset).is_none() && self.reported.insert(channel.topic.clone()) {
@@ -66,6 +81,8 @@ enum Kind {
     Text,
     WideText,
     Time,
+    /// A time in [`OTHER_TIMES`].
+    OtherTime,
     Struct(usize),
 }
 
@@ -109,6 +126,9 @@ impl Layout {
 
     fn parse(name: &str, definition: &str) -> Option<Self> {
         let definitions = Definitions::split(name, definition);
+        if definitions.is_empty(&short_name(name)) {
+            return None;
+        }
         let mut builder = Builder {
             definitions: &definitions,
             types: Vec::new(),
@@ -180,6 +200,10 @@ impl Layout {
                         cursor.times.push(cursor.at);
                         cursor.skip(8)?;
                     }
+                    Kind::OtherTime => {
+                        cursor.align(4);
+                        cursor.skip(8)?;
+                    }
                     Kind::Struct(id) => self.walk(&self.types[id].fields, cursor)?,
                 }
             }
@@ -201,7 +225,7 @@ fn min_size(types: &[Type], kind: Kind) -> usize {
     match kind {
         Kind::Number(size) => size,
         Kind::Text | Kind::WideText => 4,
-        Kind::Time => 8,
+        Kind::Time | Kind::OtherTime => 8,
         Kind::Struct(id) => types[id].min_size,
     }
 }
@@ -298,6 +322,13 @@ impl<'a> Definitions<'a> {
         }
         Self(types)
     }
+
+    /// Whether the definition of `name` has no fields or constants.
+    fn is_empty(&self, name: &str) -> bool {
+        self.0
+            .get(name)
+            .is_none_or(|lines| lines.iter().all(|line| line.is_empty()))
+    }
 }
 
 /// `package/Name` of a type that may be written `package/msg/Name`.
@@ -330,9 +361,8 @@ impl Builder<'_> {
             let count = Count::Fixed(2);
             fields.push(Field { kind, count });
         } else {
-            let package = name.split('/').next().unwrap_or_default();
             for line in self.definitions.0.get(name)? {
-                fields.extend(self.field(package, line)?);
+                fields.extend(self.field(name, line)?);
             }
         }
         if fields.is_empty() {
@@ -359,9 +389,9 @@ impl Builder<'_> {
         Some(id)
     }
 
-    /// The field on `line`, `Some(None)` for a constant or a blank line and
+    /// The field of the type `owner` on `line`, `Some(None)` for a constant or a blank line and
     /// `None` when the line cannot be read.
-    fn field(&mut self, package: &str, line: &str) -> Option<Option<Field>> {
+    fn field(&mut self, owner: &str, line: &str) -> Option<Option<Field>> {
         let mut words = line.split_whitespace();
         let Some(declared) = words.next() else {
             return Some(None);
@@ -393,15 +423,18 @@ impl Builder<'_> {
             "wstring" => Kind::WideText,
             "Header" => Kind::Struct(self.build("std_msgs/Header")?),
             other => {
-                let name = if other.contains('/') {
+                let package = owner.split('/').next().unwrap_or_default();
+                let declared = if other.contains('/') {
                     short_name(other)
                 } else {
                     format!("{package}/{other}")
                 };
-                if name == "builtin_interfaces/Time" {
-                    Kind::Time
+                if declared != "builtin_interfaces/Time" {
+                    Kind::Struct(self.build(&declared)?)
+                } else if OTHER_TIMES.contains(&(owner, name)) {
+                    Kind::OtherTime
                 } else {
-                    Kind::Struct(self.build(&name)?)
+                    Kind::Time
                 }
             }
         };
@@ -412,7 +445,7 @@ impl Builder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{channel, HEADER_DEFINITION};
+    use crate::testing::{channel, channel_with_schema_id, warnings, HEADER_DEFINITION};
     use edgefirst_schemas::{
         builtin_interfaces::Time, foxglove_msgs::FoxgloveCompressedVideo, sensor_msgs::Image,
     };
@@ -813,15 +846,117 @@ mod tests {
     }
 
     #[test]
-    fn a_topic_is_reported_once() {
+    fn a_topic_that_does_not_match_is_reported_once() {
         let definition = format!("std_msgs/Header header\n{HEADER_DEFINITION}");
         let mut restamper = Restamper::default();
-        for topic in ["/a", "/b"] {
-            let channel = channel(topic, "a_msgs/msg/A", &definition);
-            for _ in 0..3 {
-                restamper.shift(&channel, &mut [0, 1, 0, 0], OFFSET);
+        let logged = warnings(|| {
+            for topic in ["/a", "/b"] {
+                let channel = channel(topic, "a_msgs/msg/A", &definition);
+                for _ in 0..3 {
+                    restamper.shift(&channel, &mut [0, 1, 0, 0], OFFSET);
+                }
             }
+        });
+        assert_eq!(logged.len(), 2, "{logged:?}");
+        assert!(logged[0].contains("/a") && logged[1].contains("/b"));
+    }
+
+    #[test]
+    fn messages_without_a_definition_are_reported_and_unchanged() {
+        let message = Cdr::new().header(1, 1).0;
+        for definition in ["", " \n\n", "# a comment\n", "Unknown x\n"] {
+            let channel = channel("/a", "a_msgs/msg/A", definition);
+            let mut restamper = Restamper::default();
+            let mut data = message.clone();
+            let logged = warnings(|| {
+                restamper.shift(&channel, &mut data, OFFSET);
+                restamper.shift(&channel, &mut data, OFFSET);
+            });
+            assert_eq!(logged.len(), 1, "{definition:?}: {logged:?}");
+            assert!(logged[0].contains("a_msgs/msg/A"));
+            assert_eq!(data, message);
         }
-        assert_eq!(restamper.reported.len(), 2);
+        let mut channel = channel("/a", "a_msgs/msg/A", "");
+        channel.schema = None;
+        let mut data = message.clone();
+        let logged = warnings(|| Restamper::default().shift(&channel, &mut data, OFFSET));
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert_eq!(data, message);
+    }
+
+    #[test]
+    fn schemas_with_one_name_keep_their_own_layouts() {
+        let end = "builtin_interfaces/Time end\n";
+        let stamped = channel_with_schema_id(1, "/a", "a_msgs/msg/A", end);
+        let named = channel_with_schema_id(2, "/b", "a_msgs/msg/A", &format!("string name\n{end}"));
+        let text = channel_with_schema_id(3, "/c", "a_msgs/msg/A", "string name\n");
+        let mut restamper = Restamper::default();
+        let mut shifted = |channel: &Channel, mut data: Vec<u8>| {
+            restamper.shift(channel, &mut data, 86_400 * SECOND);
+            data
+        };
+        assert_eq!(
+            shifted(&stamped, Cdr::new().u32(1).u32(5).0),
+            Cdr::new().u32(86_401).u32(5).0
+        );
+        assert_eq!(
+            shifted(&named, Cdr::new().text("abc").u32(1).u32(5).0),
+            Cdr::new().text("abc").u32(86_401).u32(5).0
+        );
+        let message = Cdr::new().text("abc").0;
+        assert_eq!(shifted(&text, message.clone()), message);
+    }
+
+    #[test]
+    fn times_that_are_not_stamps_are_kept() {
+        for (name, field) in OTHER_TIMES {
+            let definition = format!(
+                "std_msgs/Header header\nbuiltin_interfaces/Time {field}\nint16 last\n\
+                 {HEADER_DEFINITION}"
+            );
+            let message = |sec, other| {
+                let data = Cdr::new().header(sec, 5).u32(other).u32(8);
+                data.u8(1).u8(0).0
+            };
+            assert_eq!(
+                shifted(name, &definition, message(1, 7), 86_400 * SECOND),
+                message(86_401, 7),
+                "{name} {field}"
+            );
+            assert_eq!(
+                shifted("a_msgs/msg/A", &definition, message(1, 7), 86_400 * SECOND),
+                message(86_401, 86_407)
+            );
+        }
+    }
+
+    #[test]
+    fn a_big_endian_message_is_shifted() {
+        let definition = format!(
+            "std_msgs/Header header\nuint8 flag\nfloat64[] values\nstring[] names\n\
+             builtin_interfaces/Time end\n{HEADER_DEFINITION}"
+        );
+        let message = |sec: u32| {
+            let mut data = vec![0, 0, 0, 0];
+            let mut put = |bytes: &[u8]| data.extend_from_slice(bytes);
+            put(&sec.to_be_bytes());
+            put(&5u32.to_be_bytes());
+            put(&4u32.to_be_bytes());
+            put(b"map\0");
+            put(&[9, 0, 0, 0]);
+            put(&2u32.to_be_bytes());
+            put(&1.5f64.to_be_bytes());
+            put(&2.5f64.to_be_bytes());
+            put(&1u32.to_be_bytes());
+            put(&3u32.to_be_bytes());
+            put(b"ab\0\0");
+            put(&(sec + 1).to_be_bytes());
+            put(&6u32.to_be_bytes());
+            data
+        };
+        assert_eq!(
+            shifted("a_msgs/msg/A", &definition, message(1), 86_400 * SECOND),
+            message(86_401)
+        );
     }
 }
