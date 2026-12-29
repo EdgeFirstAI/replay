@@ -968,11 +968,21 @@ mod tests {
         let mut recording = Recording::new();
         recording.json("/cmd_vel", T0, "{}");
         let data = recording.finish();
+        let sessions = Loopback::open();
+        let args = args(&[]);
+        let selection = select_topics(&args, get_topics(&data, None));
+        let run = AtomicBool::new(true);
         let (done, finished) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            done.send(received(&data, &[]).0.len()).unwrap();
+        let ended = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                replay(&args, &data, None, &selection, &sessions.replay, &run).unwrap();
+                let _ = done.send(());
+            });
+            let ended = finished.recv_timeout(Duration::from_secs(5));
+            run.store(false, Ordering::Relaxed);
+            ended
         });
-        assert_eq!(finished.recv_timeout(Duration::from_secs(15)), Ok(0));
+        assert_eq!(ended, Ok(()));
     }
 
     #[test]
