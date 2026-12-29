@@ -7,6 +7,7 @@ mod args;
 mod image_publish;
 mod output;
 mod restamp;
+mod schedule;
 mod services;
 #[cfg(test)]
 mod testing;
@@ -30,6 +31,7 @@ use mcap::{read::Options, Message, MessageStream, Summary};
 use memmap2::Mmap;
 use output::Output;
 use restamp::Restamper;
+use schedule::Schedule;
 use services::ServiceHandler;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
@@ -232,7 +234,8 @@ fn replay(
     session: &Session,
     run: &AtomicBool,
 ) -> mcap::McapResult<()> {
-    let timeline = Timeline::read(data, summary)?;
+    let published = |topic: &str| selection.publish.contains_key(topic);
+    let timeline = Timeline::read(data, summary, published)?;
     let timestamp_id = TimestampId::from(session.zid());
     let src_pid = process::id();
     let mut restamper = Restamper::default();
@@ -259,7 +262,10 @@ fn replay(
         let mut frame_seq = 0u64;
         let mut frame_cdr = Vec::new();
 
-        for (index, mut message) in messages(data)?.enumerate() {
+        let messages = messages(data)?
+            .enumerate()
+            .filter(|(_, message)| published(&message.channel.topic));
+        for (index, mut message) in Schedule::new(messages, &timeline) {
             let Some(key) = selection.publish.get(&message.channel.topic) else {
                 continue;
             };
@@ -349,7 +355,7 @@ fn replay(
 
 /// Start of one pass through a recording.
 struct Start {
-    /// Position in the file of the first published message.
+    /// Position in the file of the message sent first.
     index: usize,
     instant: Instant,
     /// Nanoseconds from the log time of that message to the current time.
@@ -894,6 +900,41 @@ mod tests {
         assert_eq!(samples.len(), 3);
         assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    #[test]
+    fn a_message_written_early_does_not_delay_the_others() {
+        let mut recording = Recording::new();
+        recording.json("/status", T0, "0");
+        recording.json("/planner/plan", T0 + 600 * MS, "600");
+        for i in 1..=5 {
+            recording.json("/status", T0 + i * 100 * MS, &(i * 100).to_string());
+        }
+        let data = recording.finish();
+        let sessions = Loopback::open();
+        let arrivals = std::sync::Mutex::new(Vec::new());
+        let subscriber = sessions.observe();
+        let args = args(&["--one-shot"]);
+        let summary = Summary::read(&data).unwrap();
+        let selection = select_topics(&args, get_topics(&data, summary.as_ref()));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while let Ok(Some(sample)) = subscriber.recv_timeout(Duration::from_secs(2)) {
+                    let due: u64 = sample.payload().try_to_string().unwrap().parse().unwrap();
+                    arrivals.lock().unwrap().push((due, Instant::now()));
+                }
+            });
+            let run = AtomicBool::new(true);
+            let session = &sessions.replay;
+            replay(&args, &data, summary.as_ref(), &selection, session, &run).unwrap();
+        });
+        let arrivals = arrivals.into_inner().unwrap();
+        assert_eq!(arrivals.len(), 7);
+        for (i, (due, at)) in arrivals.iter().enumerate() {
+            assert_eq!(*due, i as u64 * 100);
+            let late = (*at - arrivals[0].1).as_millis().abs_diff(u128::from(*due));
+            assert!(late < 90, "{due} ms message is {late} ms off");
+        }
     }
 
     #[test]

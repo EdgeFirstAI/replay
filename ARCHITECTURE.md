@@ -61,6 +61,11 @@ The playback time of each message, computed once before the first loop:
 - `clock_step` Metadata records are read through the summary, or by a scan of the file, and each step is subtracted from the messages logged after it
 - The typical interval of a topic is the median gap between its messages
 - On the timeline sorted by log time, a gap longer than ten typical intervals of the topic that ends it is shortened to one interval
+- A message logged before the previous one of its topic is due with the latest message before it in the file
+
+### schedule.rs
+
+Puts the messages in the order of their playback times while the file is read. A message is held while the timeline has an earlier one further on in the file, up to 64 MiB in total. Beyond that the earliest message held is sent without waiting.
 
 ### restamp.rs
 

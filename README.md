@@ -168,7 +168,9 @@ Holding these topics back does not stop a running controller from acting on the 
 
 ### Timing
 
-Messages are sent with the gaps they were recorded with, divided by `--replay-speed`. A message logged before the first one is sent at once. Steps of the recorder's clock that are described by `clock_step` records are taken out. Any other pause longer than ten typical intervals of the topic that ends it is shortened to one interval, where the typical interval is the median gap between the messages of that topic.
+Messages are sent in the order of their log times, with the gaps they were recorded with, divided by `--replay-speed`. Recorders can write a message after others that were logged later, so replay reads ahead and holds up to 64 MiB of messages to put them in order. When that is not enough, a message that is found too late is sent at once. The messages of one topic are always sent in the order they were written.
+
+Steps of the recorder's clock that are described by `clock_step` records are taken out. Any other pause longer than ten typical intervals of the topic that ends it is shortened to one interval, where the typical interval is the median gap between the messages of that topic.
 
 This also shortens real pauses when the median gap of the topic that ends them is far below its period: a topic sent in bursts, a topic with two publishers, or a recording that holds only a topic with irregular gaps. Such a recording plays in less time than it covers.
 
@@ -178,7 +180,7 @@ Samples are sent with Zenoh's default congestion control, which drops them when 
 
 Each sample carries the recorded publish time as its Zenoh timestamp, or the log time when no publish time was recorded, so recording a replay keeps the original acquisition times.
 
-With `--restamp`, every time in the CDR messages and every sample timestamp is shifted by one amount, which makes the first published message current and keeps the gaps between stamps. Clock steps and shortened pauses change when messages are sent, not the amount: after a step of an hour forward, stamps are an hour ahead of the current time for the rest of the loop, and after a step back they are an hour behind it. Each loop uses a new amount. With a `--replay-speed` other than 1, stamps drift from the current time as the loop goes on, because their gaps are not scaled.
+With `--restamp`, the stamps in the CDR messages and every sample timestamp are shifted by one amount, which makes the first published message current and keeps the gaps between stamps. Clock steps and shortened pauses change when messages are sent, not the amount: after a step of an hour forward, stamps are an hour ahead of the current time for the rest of the loop, and after a step back they are an hour behind it. Each loop uses a new amount. With a `--replay-speed` other than 1, stamps drift from the current time as the loop goes on, because their gaps are not scaled.
 
 What `--restamp` shifts in a message:
 

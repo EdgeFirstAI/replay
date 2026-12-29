@@ -69,22 +69,30 @@ impl ClockStep {
 struct Entry {
     topic: Option<usize>,
     log_time: u64,
+    published: bool,
 }
 
 /// Playback time of every message, by position in the file.
 #[derive(Debug, Default)]
 pub struct Timeline {
     play: Vec<i128>,
+    /// Earliest playback time of the published messages from each position on.
+    earliest: Vec<i128>,
 }
 
 impl Timeline {
     /// Builds the timeline of a recording. Recorded clock steps are taken out,
     /// and each remaining pause longer than about ten typical intervals of the
-    /// topic that ends it is shortened to one interval.
-    pub fn read(data: &[u8], summary: Option<&Summary>) -> McapResult<Self> {
-        let entries = match summary.and_then(|s| indexed_entries(data, s)) {
+    /// topic that ends it is shortened to one interval. `published` tells
+    /// whether the messages of a topic are sent.
+    pub fn read(
+        data: &[u8],
+        summary: Option<&Summary>,
+        published: impl Fn(&str) -> bool,
+    ) -> McapResult<Self> {
+        let entries = match summary.and_then(|s| indexed_entries(data, s, &published)) {
             Some(entries) => entries,
-            None => streamed_entries(data)?,
+            None => streamed_entries(data, &published)?,
         };
         Ok(Self::new(&entries, &clock_steps(data, summary)?))
     }
@@ -92,7 +100,32 @@ impl Timeline {
     fn new(entries: &[Entry], steps: &[ClockStep]) -> Self {
         let mut play = continuous_times(entries, steps);
         shorten_long_gaps(entries, &mut play);
-        Self { play }
+        keep_topic_order(entries, &mut play);
+        let mut earliest: Vec<i128> = entries
+            .iter()
+            .zip(&play)
+            .rev()
+            .scan(i128::MAX, |earliest, (entry, time)| {
+                if entry.published {
+                    *earliest = (*earliest).min(*time);
+                }
+                Some(*earliest)
+            })
+            .collect();
+        earliest.reverse();
+        Self { play, earliest }
+    }
+
+    /// Playback time of the message at position `index` in nanoseconds, on a
+    /// clock that all messages share.
+    pub fn due(&self, index: usize) -> i128 {
+        self.play.get(index).copied().unwrap_or(i128::MIN)
+    }
+
+    /// Earliest playback time of the published messages at position `index`
+    /// and after it.
+    pub fn earliest_from(&self, index: usize) -> i128 {
+        self.earliest.get(index).copied().unwrap_or(i128::MAX)
     }
 
     /// Nanoseconds from the message at position `first` to the one at
@@ -226,6 +259,21 @@ fn shorten_long_gaps(entries: &[Entry], times: &mut [i128]) {
     }
 }
 
+/// Moves each message that is earlier than the one before it on its topic to
+/// the latest time of the messages before it in the file.
+fn keep_topic_order(entries: &[Entry], times: &mut [i128]) {
+    let mut previous: HashMap<usize, i128> = HashMap::new();
+    let mut latest = i128::MIN;
+    for (entry, time) in entries.iter().zip(times) {
+        let Some(id) = entry.topic else { continue };
+        if previous.get(&id).is_some_and(|previous| *time < *previous) {
+            *time = latest;
+        }
+        previous.insert(id, *time);
+        latest = latest.max(*time);
+    }
+}
+
 /// Numbers topics in the order they are first seen.
 #[derive(Default)]
 struct TopicIds(HashMap<String, usize>);
@@ -246,7 +294,11 @@ impl TopicIds {
 
 /// Entries in file order from the message indexes, or `None` when they do not
 /// cover the whole file.
-fn indexed_entries(data: &[u8], summary: &Summary) -> Option<Vec<Entry>> {
+fn indexed_entries(
+    data: &[u8],
+    summary: &Summary,
+    published: impl Fn(&str) -> bool,
+) -> Option<Vec<Entry>> {
     let expected = summary.stats.as_ref()?.message_count;
     let mut chunks: Vec<_> = summary.chunk_indexes.iter().collect();
     chunks.sort_by_key(|c| c.chunk_start_offset);
@@ -260,9 +312,14 @@ fn indexed_entries(data: &[u8], summary: &Summary) -> Option<Vec<Entry>> {
         let mut messages = Vec::new();
         for (channel, records) in summary.read_message_indexes(data, chunk).ok()? {
             let topic = ids.id(&channel.topic);
+            let published = published(&channel.topic);
             messages.extend(records.into_iter().map(|r| {
-                let log_time = r.log_time;
-                (r.offset, Entry { topic, log_time })
+                let entry = Entry {
+                    topic,
+                    log_time: r.log_time,
+                    published,
+                };
+                (r.offset, entry)
             }));
         }
         messages.sort_by_key(|(offset, _)| *offset);
@@ -272,7 +329,7 @@ fn indexed_entries(data: &[u8], summary: &Summary) -> Option<Vec<Entry>> {
 }
 
 /// Entries in file order from the messages themselves.
-fn streamed_entries(data: &[u8]) -> McapResult<Vec<Entry>> {
+fn streamed_entries(data: &[u8], published: impl Fn(&str) -> bool) -> McapResult<Vec<Entry>> {
     let mut ids = TopicIds::default();
     Ok(
         MessageStream::new_with_options(data, Options::IgnoreEndMagic.into())?
@@ -280,6 +337,7 @@ fn streamed_entries(data: &[u8]) -> McapResult<Vec<Entry>> {
             .map(|m| Entry {
                 topic: ids.id(&m.channel.topic),
                 log_time: m.log_time,
+                published: published(&m.channel.topic),
             })
             .collect(),
     )
@@ -336,6 +394,7 @@ mod tests {
             .map(|(topic, log_time)| Entry {
                 topic: Some(*topic),
                 log_time: *log_time,
+                published: true,
             })
             .collect()
     }
@@ -569,9 +628,9 @@ mod tests {
     fn steps_are_read_through_the_summary() {
         let data = stepped_recording().finish();
         let summary = Summary::read(&data).unwrap().unwrap();
-        assert_eq!(indexed_entries(&data, &summary).unwrap().len(), 8);
+        assert_eq!(indexed_entries(&data, &summary, |_| true).unwrap().len(), 8);
         assert_eq!(indexed_clock_steps(&data, &summary).unwrap().len(), 1);
-        let t = Timeline::read(&data, Some(&summary)).unwrap();
+        let t = Timeline::read(&data, Some(&summary), |_| true).unwrap();
         assert_eq!(status_offsets(&t), STEPPED.map(|s| s * SEC));
     }
 
@@ -579,7 +638,7 @@ mod tests {
     fn steps_are_read_from_a_file_without_a_summary() {
         let data = stepped_recording().truncated();
         assert!(!matches!(Summary::read(&data), Ok(Some(_))));
-        let t = Timeline::read(&data, None).unwrap();
+        let t = Timeline::read(&data, None, |_| true).unwrap();
         assert_eq!(status_offsets(&t), STEPPED.map(|s| s * SEC));
     }
 
@@ -594,8 +653,8 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            times(indexed_entries(&data, &summary).unwrap()),
-            times(streamed_entries(&data).unwrap())
+            times(indexed_entries(&data, &summary, |_| true).unwrap()),
+            times(streamed_entries(&data, |_| true).unwrap())
         );
     }
 
