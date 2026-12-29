@@ -106,7 +106,11 @@ pub struct Args {
     /// Topics that command the robot to publish as well (space-delimited).
     /// They are held back unless named here: cmd_vel, safety_stop, estop,
     /// controller/stop, controller/mode, controller/cmd, follow/enable,
-    /// planner/goal_pose, planner/goal, robot/cmd_vel, robot/safety_stop
+    /// planner/goal_pose, planner/goal, robot/cmd_vel, robot/safety_stop.
+    ///
+    /// The names are matched exactly. Commands recorded from a robot whose
+    /// command topics have other names are published: check the topics of the
+    /// recording with --list, and name those in --ignore-topics
     #[arg(long, env = "ALLOW_COMMAND_TOPICS", value_delimiter = ' ', value_parser = parse_command_topic)]
     pub allow_command_topics: Vec<Option<String>>,
 
@@ -377,21 +381,66 @@ mod tests {
         assert_eq!(names, ["CONNECT"]);
     }
 
+    /// The part of `text` between `start` and the next `end`.
+    fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+        let (_, rest) = text.split_once(start).expect(start);
+        rest.split_once(end).expect(end).0
+    }
+
+    /// The parts of `text` between backquotes.
+    fn quoted(text: &str) -> Vec<&str> {
+        text.split('`').skip(1).step_by(2).collect()
+    }
+
     #[test]
-    fn every_command_topic_is_documented() {
-        let mut help = Args::command();
-        let help = help.render_long_help().to_string();
-        for topic in COMMAND_TOPICS {
-            assert!(help.contains(topic), "help: {topic}");
-            let row = format!("| `{topic}` |");
-            assert!(
-                include_str!("../README.md").contains(&row),
-                "README: {topic}"
-            );
-            assert!(
-                include_str!("../replay.default").contains(&format!("#   {topic}\n")),
-                "replay.default: {topic}"
-            );
+    fn the_documents_name_exactly_the_command_topics() {
+        let command = Args::command();
+        let option = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == "allow_command_topics")
+            .unwrap();
+        let help = option.get_help().unwrap().to_string();
+        let help = between(&(help + "."), "unless named here: ", ".").to_owned();
+
+        let readme = between(
+            include_str!("../README.md"),
+            "### Topics that command the robot\n",
+            "\n### ",
+        );
+        let settings = between(
+            include_str!("../replay.default"),
+            "# Wildcards are not accepted.\n# Accepted values:\n",
+            "# Example: ALLOW_COMMAND_TOPICS",
+        );
+        let changes = include_str!("../CHANGELOG.md")
+            .lines()
+            .find(|line| line.contains("not published unless `--allow-command-topics`"))
+            .unwrap();
+        let changes = between(changes, "**Breaking:** ", " are not published");
+
+        let documents = [
+            ("help", help.split(", ").map(str::trim).collect()),
+            (
+                "README.md",
+                readme
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("| `")?.split('`').next())
+                    .collect(),
+            ),
+            (
+                "replay.default",
+                settings
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("#   "))
+                    .collect(),
+            ),
+            ("CHANGELOG.md", quoted(changes)),
+        ];
+        let mut expected = COMMAND_TOPICS.to_vec();
+        expected.sort_unstable();
+        for (document, mut names) in documents {
+            names.sort_unstable();
+            assert_eq!(names, expected, "{document}");
         }
     }
 }

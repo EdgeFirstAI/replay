@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Breaking:** `cmd_vel`, `safety_stop`, `estop`, `controller/stop`, `controller/mode`, `controller/cmd`, `follow/enable`, `planner/goal_pose`, `planner/goal`, `robot/cmd_vel` and `robot/safety_stop` are not published unless `--allow-command-topics` names them.
+- **Breaking:** `cmd_vel`, `safety_stop`, `estop`, `controller/stop`, `controller/mode`, `controller/cmd`, `follow/enable`, `planner/goal_pose`, `planner/goal`, `robot/cmd_vel` and `robot/safety_stop` are not published unless `--allow-command-topics` names them. Only these exact names are held back.
 - **Breaking:** The Zenoh session is opened in the hostname namespace, and topics are published under their recorded name without the leading `/` instead of under `rt/`.
 - **Breaking:** `--dma-topic` defaults to `camera/frame`. `--topics`, `--ignore-topics`, `--dma-topic` and `--camera-image-topic` take names without the `rt/` prefix, with an optional leading `/`.
 - `CameraFrame` tensor `storage_kind` and `dtype` are taken from the HAL vocabulary (`TensorMemory::DmaBuf.code()`, `DType::U8.code()`) instead of literal numbers, and `format` is the HAL wire name from `PixelFormat::as_str()`. The values on the wire are unchanged (`2`, `0`, `"NV12"`/`"YUYV"`) (EDGEAI-2196).

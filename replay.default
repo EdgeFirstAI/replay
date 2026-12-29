@@ -44,7 +44,12 @@ IGNORE_TOPICS=""
 # Space-delimited list of topics that command the robot to publish as well.
 # WARNING: publishing these on a unit connected to a robot can move it or
 # release a stop. They are held back unless named here, even when TOPICS
-# matches them. Wildcards are not accepted.
+# matches them.
+# The names are matched exactly. Commands recorded from a robot whose command
+# topics have other names, for example base/cmd_vel, ARE published. Check the
+# topics of a recording with "edgefirst-replay FILE --list" before replaying
+# it, and name such topics in IGNORE_TOPICS.
+# Wildcards are not accepted.
 # Accepted values:
 #   cmd_vel
 #   safety_stop

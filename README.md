@@ -12,7 +12,7 @@ data through Zenoh messaging for development, testing, and demonstration.
 
 - MCAP file playback with timing preservation, including across steps of the recorder's clock
 - Recorded publish times and encodings kept on every sample, or shifted to the current time with `--restamp`
-- Topics that command the robot are held back unless they are named
+- Topics that command the robot under their default names are held back unless they are released
 - H.264 and JPEG video decoding via hardware VPU
 - DMA buffer sharing for zero-copy video pipelines
 - Zenoh pub/sub integration for message distribution
@@ -128,7 +128,17 @@ Replay joins Zenoh in a namespace named after the host, like the other EdgeFirst
 > [!WARNING]
 > A recording of a drive can contain the commands that drove the robot. Publishing them on a unit that is connected to a robot can move it or release a stop.
 
-These topics are never published by default, even when `--topics` matches them:
+> [!WARNING]
+> Only the exact names below are held back. A recording from a robot whose command topics were renamed is not covered: with `COMMAND_TOPIC=base/cmd_vel` in the controller's settings, or a topic prefix on the robot bridge, the recorded commands are published by default.
+
+List the topics of a recording before replaying it, and name every other topic that commands the robot in `--ignore-topics`:
+
+```bash
+edgefirst-replay recording.mcap --list
+edgefirst-replay recording.mcap --ignore-topics "base/cmd_vel base/safety_stop"
+```
+
+These topics are not published by default, even when `--topics` matches them:
 
 | Topic | Effect |
 |-------|--------|

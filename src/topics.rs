@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use zenoh::key_expr::OwnedKeyExpr;
 
-/// Topics that command the robot.
+/// Topics that command the robot, by their exact names.
 pub const COMMAND_TOPICS: [&str; 11] = [
     "cmd_vel",
     "safety_stop",
@@ -129,21 +129,6 @@ mod tests {
     }
 
     #[test]
-    fn the_controllers_inputs_and_commands_are_held_back() {
-        let names = [
-            "/controller/mode",
-            "/controller/cmd",
-            "/controller/stop",
-            "/planner/goal",
-            "/planner/goal_pose",
-            "/robot/cmd_vel",
-            "/robot/safety_stop",
-        ];
-        let s = select(recorded(&names), &[], &[], &[]);
-        assert!(s.publish.is_empty(), "{s:?}");
-    }
-
-    #[test]
     fn including_a_command_topic_does_not_release_it() {
         for pattern in ["**", "cmd_vel", "planner/*"] {
             let s = select(recorded_commands(), &keys(&[pattern]), &[], &[]);
@@ -167,6 +152,12 @@ mod tests {
         assert!(ignored.publish.is_empty());
         let excluded = select(recorded(&["/cmd_vel"]), &keys(&["imu"]), &[], &released);
         assert!(excluded.publish.is_empty());
+    }
+
+    #[test]
+    fn only_exact_names_are_held_back() {
+        let s = select(recorded(&["/base/cmd_vel", "/cmd_vel"]), &[], &[], &[]);
+        assert_eq!(published(&s), ["base/cmd_vel"]);
     }
 
     #[test]
