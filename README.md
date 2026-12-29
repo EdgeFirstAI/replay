@@ -107,7 +107,7 @@ edgefirst-replay recording.mcap --system
 
 ### Environment Variables
 
-These options can also be set through environment variables. [replay.default](replay.default) describes the settings of the systemd service:
+These options can also be set through environment variables. [replay.default](replay.default) describes the settings of the systemd service. A variable that is set but empty counts as not set:
 
 - `MCAP` - Path to MCAP file
 - `REPLAY_SPEED` - Playback speed

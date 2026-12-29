@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Environment variables that are set but empty, such as `CONNECT=""` and `LISTEN=""` in `replay.default`, are treated as not set instead of stopping replay at startup.
 - A message logged before the first one is sent at once instead of stalling the replay.
 - Messages are sent with the encoding recorded on their channel instead of always `application/cdr`.
 - The recorder's `/clock_step` topic is not published.

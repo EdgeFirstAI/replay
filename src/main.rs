@@ -14,7 +14,7 @@ mod timeline;
 mod topics;
 mod video_decode;
 
-use args::Args;
+use args::{scrub_empty_env, Args, KEEP};
 use clap::Parser;
 use edgefirst_hal::tensor::TensorDyn;
 use edgefirst_schemas::{
@@ -143,6 +143,9 @@ fn offset_between(from: u64, to: u64) -> i64 {
 }
 
 fn main() {
+    // SAFETY: no other thread has been started.
+    unsafe { scrub_empty_env::<Args>(KEEP) };
+
     let args = Args::parse();
 
     let _tracy = args.tracy.then(tracy_client::Client::start);

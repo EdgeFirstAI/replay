@@ -4,12 +4,40 @@
 //! CLI argument parsing and Zenoh configuration.
 
 use crate::topics::{publish_key, relative, COMMAND_TOPICS};
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use log::warn;
 use serde_json::json;
 use std::path::PathBuf;
 use tracing::level_filters::LevelFilter;
 use zenoh::{config::WhatAmI, key_expr::OwnedKeyExpr, Config};
+
+/// Environment variables whose empty value is kept.
+pub const KEEP: &[&str] = &[];
+
+/// Names of the environment variables bound to the arguments of `C` whose
+/// value, as reported by `var`, is empty and that are not in `keep`.
+pub fn empty_env_vars<C: CommandFactory>(
+    keep: &[&str],
+    var: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    C::command()
+        .get_arguments()
+        .filter_map(|arg| arg.get_env().map(|e| e.to_string_lossy().into_owned()))
+        .filter(|name| !keep.contains(&name.as_str()))
+        .filter(|name| var(name).is_some_and(|v| v.is_empty()))
+        .collect()
+}
+
+/// Removes the empty environment variables bound to the arguments of `C`,
+/// except those in `keep`.
+///
+/// # Safety
+/// No other thread may be running.
+pub unsafe fn scrub_empty_env<C: CommandFactory>(keep: &[&str]) {
+    for name in empty_env_vars::<C>(keep, |name| std::env::var(name).ok()) {
+        std::env::remove_var(&name);
+    }
+}
 
 /// Command-line arguments for EdgeFirst Replay Node.
 ///
@@ -295,9 +323,63 @@ mod tests {
         assert_eq!(zenoh_namespace_from(String::new()), "localhost");
         assert_eq!(zenoh_namespace_from("a/b".into()), "localhost");
     }
+
+    /// Variables with a default other than an empty value that take that
+    /// default when they are empty.
+    const DEFAULT_WHEN_EMPTY: [&str; 7] = [
+        "REPLAY_SPEED",
+        "CAMERA_IMAGE_BUFFERS",
+        "RESTAMP",
+        "RUST_LOG",
+        "TRACY",
+        "MODE",
+        "NO_MULTICAST_SCOUTING",
+    ];
+
+    fn lookup<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            let (_, value) = vars.iter().find(|(key, _)| *key == name)?;
+            Some((*value).to_owned())
+        }
+    }
+
+    #[test]
+    fn variables_with_a_default_are_kept_or_listed() {
+        for arg in Args::command().get_arguments() {
+            let Some(env) = arg.get_env() else { continue };
+            let name = env.to_string_lossy();
+            if arg.get_default_values().iter().any(|d| !d.is_empty()) {
+                assert!(
+                    KEEP.contains(&&*name) || DEFAULT_WHEN_EMPTY.contains(&&*name),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_empty_variables_of_the_arguments_are_selected() {
+        let vars = [
+            ("CONNECT", ""),
+            ("LISTEN", ""),
+            ("MODE", "peer"),
+            ("NOT_AN_ARGUMENT", ""),
+        ];
+        let names = empty_env_vars::<Args>(KEEP, lookup(&vars));
+        assert_eq!(names, ["CONNECT", "LISTEN"]);
+        assert!(empty_env_vars::<Args>(KEEP, lookup(&[])).is_empty());
+    }
+
+    #[test]
+    fn kept_variables_are_not_selected() {
+        let vars = [("CONNECT", ""), ("LISTEN", "")];
+        let names = empty_env_vars::<Args>(&["LISTEN"], lookup(&vars));
+        assert_eq!(names, ["CONNECT"]);
+    }
+
     #[test]
     fn every_command_topic_is_documented() {
-        let mut help = <Args as clap::CommandFactory>::command();
+        let mut help = Args::command();
         let help = help.render_long_help().to_string();
         for topic in COMMAND_TOPICS {
             assert!(help.contains(topic), "help: {topic}");

@@ -8,6 +8,10 @@ version = "3.0.0"
 edition = "2021"
 rust-version = "1.94"
 
+[[test]]
+name = "env_scrub"
+harness = false
+
 [profile.release]
 opt-level = 3
 lto = true
