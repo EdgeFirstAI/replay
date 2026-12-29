@@ -136,14 +136,21 @@ These topics are never published by default, even when `--topics` matches them:
 | `safety_stop` | Holds or releases the safety stop |
 | `estop` | Emergency stop |
 | `controller/stop` | Holds or releases the operator's stop |
+| `controller/mode` | Switches the controller between preview and drive |
+| `controller/cmd` | Velocity command with a stamp, as the controller sent it |
 | `follow/enable` | Starts or stops following a person |
 | `planner/goal_pose` | Goal the robot drives to |
+| `planner/goal` | Goal the planner holds, which the controller pairs with the path it drives |
+| `robot/cmd_vel` | Velocity command for a robot bridge with prefixed topics |
+| `robot/safety_stop` | Safety stop for a robot bridge with prefixed topics |
 
 `--allow-command-topics` publishes the ones it names, and logs a warning. It takes exact names only:
 
 ```bash
 edgefirst-replay recording.mcap --allow-command-topics "planner/goal_pose"
 ```
+
+The goal marker of a replayed drive needs `planner/goal`, so it is missing by default.
 
 Holding these topics back does not stop a running controller from acting on the other replayed topics. Replay a drive only on a unit that is off the robot or with the robot bridge stopped.
 

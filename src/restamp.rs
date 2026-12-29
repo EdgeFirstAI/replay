@@ -6,21 +6,33 @@
 
 use log::warn;
 use mcap::{Channel, Schema};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const NANOS_PER_SEC: i128 = 1_000_000_000;
+
+/// Most elements in an array of fixed size.
+const MAX_ARRAY: usize = 1 << 20;
+
+/// Most strings, times and nested messages walked in one message.
+const MAX_ELEMENTS: usize = 1 << 20;
+
+/// Most types open at once while a definition is read, the message included.
+const MAX_DEPTH: usize = 32;
 
 /// Shifts the times of messages, keeping the layout of each schema.
 #[derive(Default)]
 pub struct Restamper {
     layouts: HashMap<String, Option<Layout>>,
+    /// Topics with a message that did not match its layout.
+    reported: HashSet<String>,
 }
 
 impl Restamper {
     /// Adds `offset` nanoseconds to every `builtin_interfaces/Time` in a
     /// message of `channel`, except those that are zero. Messages that are
-    /// not CDR are left alone, and so are those whose layout is unknown, with
-    /// one warning per schema.
+    /// not CDR are left alone. So are those whose layout is unknown, with one
+    /// warning per schema, and those that do not match their layout, with one
+    /// warning per topic.
     pub fn shift(&mut self, channel: &Channel, data: &mut [u8], offset: i64) {
         if channel.message_encoding != "cdr" {
             return;
@@ -38,9 +50,9 @@ impl Restamper {
         let Some(Some(layout)) = self.layouts.get(&schema.name) else {
             return;
         };
-        if layout.shift(data, offset).is_none() {
+        if layout.shift(data, offset).is_none() && self.reported.insert(channel.topic.clone()) {
             warn!(
-                "Times in a message on {} are not shifted: it does not match {}",
+                "Times in messages on {} are not shifted when they do not match {}",
                 channel.topic, schema.name
             );
         }
@@ -69,10 +81,20 @@ struct Field {
     count: Count,
 }
 
+/// A message type.
+#[derive(Debug)]
+struct Type {
+    fields: Vec<Field>,
+    /// Fewest bytes a value is encoded in, at least 1.
+    min_size: usize,
+    has_time: bool,
+}
+
 /// Fields of a message type and of the types it contains.
 #[derive(Debug)]
 struct Layout {
-    types: Vec<Vec<Field>>,
+    /// Each type comes after the types it contains.
+    types: Vec<Type>,
     /// Fields of the message up to its last time.
     root: Vec<Field>,
 }
@@ -95,13 +117,9 @@ impl Layout {
         };
         let id = builder.build(&short_name(name))?;
         let types = builder.types;
-        let has_time: Vec<bool> = types.iter().map(|t| contains_time(&types, t)).collect();
-        let last = types[id].iter().rposition(|f| match f.kind {
-            Kind::Time => true,
-            Kind::Struct(id) => has_time[id],
-            _ => false,
-        });
-        let root = types[id][..last.map_or(0, |i| i + 1)].to_vec();
+        let fields = &types[id].fields;
+        let last = fields.iter().rposition(|f| has_time(&types, f.kind));
+        let root = fields[..last.map_or(0, |i| i + 1)].to_vec();
         Some(Self { types, root })
     }
 
@@ -120,6 +138,7 @@ impl Layout {
             at: 0,
             big_endian,
             times: Vec::new(),
+            elements: MAX_ELEMENTS,
         };
         self.walk(&self.root, &mut cursor)?;
         for at in std::mem::take(&mut cursor.times) {
@@ -134,13 +153,17 @@ impl Layout {
                 Count::Fixed(count) => count,
                 Count::Sequence => cursor.length()?,
             };
+            if count.checked_mul(min_size(&self.types, field.kind))? > cursor.remaining() {
+                return None;
+            }
             if let Kind::Number(size) = field.kind {
                 if count > 0 {
                     cursor.align(size);
-                    cursor.skip(count.checked_mul(size)?)?;
+                    cursor.skip(count * size)?;
                 }
                 continue;
             }
+            cursor.elements = cursor.elements.checked_sub(count)?;
             for _ in 0..count {
                 match field.kind {
                     Kind::Number(_) => {}
@@ -157,7 +180,7 @@ impl Layout {
                         cursor.times.push(cursor.at);
                         cursor.skip(8)?;
                     }
-                    Kind::Struct(id) => self.walk(&self.types[id], cursor)?,
+                    Kind::Struct(id) => self.walk(&self.types[id].fields, cursor)?,
                 }
             }
         }
@@ -165,12 +188,22 @@ impl Layout {
     }
 }
 
-fn contains_time(types: &[Vec<Field>], fields: &[Field]) -> bool {
-    fields.iter().any(|f| match f.kind {
+fn has_time(types: &[Type], kind: Kind) -> bool {
+    match kind {
         Kind::Time => true,
-        Kind::Struct(id) => contains_time(types, &types[id]),
+        Kind::Struct(id) => types[id].has_time,
         _ => false,
-    })
+    }
+}
+
+/// Fewest bytes a value of `kind` is encoded in, without padding.
+fn min_size(types: &[Type], kind: Kind) -> usize {
+    match kind {
+        Kind::Number(size) => size,
+        Kind::Text | Kind::WideText => 4,
+        Kind::Time => 8,
+        Kind::Struct(id) => types[id].min_size,
+    }
 }
 
 fn shift_time(time: &mut [u8], big_endian: bool, offset: i64) {
@@ -207,9 +240,15 @@ struct Cursor<'a> {
     at: usize,
     big_endian: bool,
     times: Vec<usize>,
+    /// Elements that may still be walked.
+    elements: usize,
 }
 
 impl Cursor<'_> {
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.at)
+    }
+
     fn align(&mut self, size: usize) {
         self.at = self.at.next_multiple_of(size);
     }
@@ -268,19 +307,20 @@ fn short_name(name: &str) -> String {
 
 struct Builder<'a> {
     definitions: &'a Definitions<'a>,
-    types: Vec<Vec<Field>>,
+    types: Vec<Type>,
     ids: HashMap<String, usize>,
     open: Vec<String>,
 }
 
 impl Builder<'_> {
     /// Adds the type `name` and those it contains. Returns `None` when a
-    /// definition is missing or a type contains itself.
+    /// definition is missing, a type contains itself or the types are nested
+    /// deeper than [`MAX_DEPTH`].
     fn build(&mut self, name: &str) -> Option<usize> {
         if let Some(id) = self.ids.get(name) {
             return Some(*id);
         }
-        if self.open.iter().any(|open| open == name) {
+        if self.open.len() == MAX_DEPTH || self.open.iter().any(|open| open == name) {
             return None;
         }
         self.open.push(name.to_owned());
@@ -302,7 +342,19 @@ impl Builder<'_> {
         }
         self.open.pop();
         let id = self.types.len();
-        self.types.push(fields);
+        let min_size = fields.iter().fold(0usize, |total, field| {
+            let size = match field.count {
+                Count::Fixed(count) => count.saturating_mul(min_size(&self.types, field.kind)),
+                Count::Sequence => 4,
+            };
+            total.saturating_add(size)
+        });
+        let has_time = fields.iter().any(|f| has_time(&self.types, f.kind));
+        self.types.push(Type {
+            fields,
+            min_size,
+            has_time,
+        });
         self.ids.insert(name.to_owned(), id);
         Some(id)
     }
@@ -323,7 +375,13 @@ impl Builder<'_> {
             Some((base, size)) => match size.strip_suffix(']')? {
                 "" => (base, Count::Sequence),
                 bound if bound.starts_with("<=") => (base, Count::Sequence),
-                size => (base, Count::Fixed(size.parse().ok()?)),
+                size => {
+                    let size = size.parse().ok()?;
+                    if !(1..=MAX_ARRAY).contains(&size) {
+                        return None;
+                    }
+                    (base, Count::Fixed(size))
+                }
             },
         };
         let kind = match base.split("<=").next().unwrap_or_default() {
@@ -599,5 +657,143 @@ mod tests {
         let video = FoxgloveCompressedVideo::<&[u8]>::from_cdr(&data).unwrap();
         assert_eq!(video.stamp(), time(12, 8));
         assert_eq!(video.format(), "h264");
+    }
+    /// Runs `check` on its own thread and fails when it takes over 5 s.
+    fn at_once(check: impl FnOnce() + Send + 'static) {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            check();
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the check panicked or did not finish");
+    }
+
+    /// A root type and `depth` nested ones, each holding the next `width`
+    /// times. The innermost holds `leaf`.
+    fn nested(depth: usize, width: usize, leaf: &str) -> String {
+        let mut definition = "T1 a\n".repeat(width);
+        for level in 1..=depth {
+            let field = if level == depth {
+                format!("{leaf}\n")
+            } else {
+                format!("T{} a\n", level + 1).repeat(width)
+            };
+            definition += &format!("===\nMSG: a_msgs/T{level}\n{field}");
+        }
+        definition
+    }
+
+    #[test]
+    fn a_count_larger_than_the_message_is_refused() {
+        at_once(|| {
+            for field in ["string[] names", "std_msgs/Header[] more", "Nothing[] none"] {
+                let definition = format!(
+                    "std_msgs/Header header\n{field}\nbuiltin_interfaces/Time end\n\
+                     {HEADER_DEFINITION}===\nMSG: a_msgs/Nothing\n"
+                );
+                for count in [100, u32::MAX] {
+                    let message = Cdr::new().header(1, 1).u32(count).u32(1).u32(1).0;
+                    assert_eq!(
+                        shifted("a_msgs/msg/A", &definition, message.clone(), OFFSET),
+                        message,
+                        "{field}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn arrays_of_a_type_without_size_have_no_layout() {
+        at_once(|| {
+            for field in ["Nil[] a", "Nil[4000000000] a", "Nil[4] a"] {
+                let definition = format!(
+                    "{field}\nbuiltin_interfaces/Time end\n===\nMSG: a_msgs/Nil\nuint8[0] none\n"
+                );
+                assert!(
+                    Layout::parse("a_msgs/msg/A", &definition).is_none(),
+                    "{field}"
+                );
+                let message = Cdr::new().u32(u32::MAX).u32(1).u32(1).0;
+                assert_eq!(
+                    shifted("a_msgs/msg/A", &definition, message.clone(), OFFSET),
+                    message
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn oversized_fixed_arrays_have_no_layout() {
+        let layout = |size: usize| {
+            Layout::parse(
+                "a_msgs/msg/A",
+                &format!("uint8[{size}] a\nbuiltin_interfaces/Time end\n"),
+            )
+        };
+        assert!(layout(MAX_ARRAY).is_some());
+        assert!(layout(MAX_ARRAY + 1).is_none());
+    }
+
+    #[test]
+    fn the_elements_walked_per_message_are_limited() {
+        let definition = "string[] names\nbuiltin_interfaces/Time end\n";
+        let message = |count: usize| {
+            let mut data = Cdr::new().u32(count as u32).0;
+            data.resize(data.len() + 4 * count, 0);
+            data.extend([1, 0, 0, 0, 1, 0, 0, 0]);
+            data
+        };
+        let within = message(MAX_ELEMENTS - 1);
+        assert_ne!(
+            shifted("a_msgs/msg/A", definition, within.clone(), OFFSET),
+            within
+        );
+        let beyond = message(MAX_ELEMENTS);
+        assert_eq!(
+            shifted("a_msgs/msg/A", definition, beyond.clone(), OFFSET),
+            beyond
+        );
+    }
+
+    #[test]
+    fn deeply_nested_types_have_no_layout() {
+        at_once(|| {
+            let leaf = "builtin_interfaces/Time end";
+            let parse = |depth| Layout::parse("a_msgs/msg/A", &nested(depth, 1, leaf));
+            assert!(parse(MAX_DEPTH - 1).is_some());
+            assert!(parse(MAX_DEPTH).is_none());
+            assert!(parse(50_000).is_none());
+        });
+    }
+
+    #[test]
+    fn types_shared_at_every_level_are_read_once() {
+        at_once(|| {
+            for leaf in ["uint8 end", "builtin_interfaces/Time end"] {
+                let definition = nested(MAX_DEPTH - 1, 4, leaf);
+                assert!(Layout::parse("a_msgs/msg/A", &definition).is_some());
+                let message = Cdr::new().u32(1).u32(1).0;
+                assert_eq!(
+                    shifted("a_msgs/msg/A", &definition, message.clone(), OFFSET),
+                    message
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn a_topic_is_reported_once() {
+        let definition = format!("std_msgs/Header header\n{HEADER_DEFINITION}");
+        let mut restamper = Restamper::default();
+        for topic in ["/a", "/b"] {
+            let channel = channel(topic, "a_msgs/msg/A", &definition);
+            for _ in 0..3 {
+                restamper.shift(&channel, &mut [0, 1, 0, 0], OFFSET);
+            }
+        }
+        assert_eq!(restamper.reported.len(), 2);
     }
 }

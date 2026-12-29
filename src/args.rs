@@ -77,7 +77,8 @@ pub struct Args {
 
     /// Topics that command the robot to publish as well (space-delimited).
     /// They are held back unless named here: cmd_vel, safety_stop, estop,
-    /// controller/stop, follow/enable, planner/goal_pose
+    /// controller/stop, controller/mode, controller/cmd, follow/enable,
+    /// planner/goal_pose, planner/goal, robot/cmd_vel, robot/safety_stop
     #[arg(long, env = "ALLOW_COMMAND_TOPICS", value_delimiter = ' ', value_parser = parse_command_topic)]
     pub allow_command_topics: Vec<Option<String>>,
 
@@ -293,5 +294,22 @@ mod tests {
         assert_eq!(zenoh_namespace_from("unit-1".into()), "unit-1");
         assert_eq!(zenoh_namespace_from(String::new()), "localhost");
         assert_eq!(zenoh_namespace_from("a/b".into()), "localhost");
+    }
+    #[test]
+    fn every_command_topic_is_documented() {
+        let mut help = <Args as clap::CommandFactory>::command();
+        let help = help.render_long_help().to_string();
+        for topic in COMMAND_TOPICS {
+            assert!(help.contains(topic), "help: {topic}");
+            let row = format!("| `{topic}` |");
+            assert!(
+                include_str!("../README.md").contains(&row),
+                "README: {topic}"
+            );
+            assert!(
+                include_str!("../replay.default").contains(&format!("#   {topic}\n")),
+                "replay.default: {topic}"
+            );
+        }
     }
 }

@@ -7,13 +7,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use zenoh::key_expr::OwnedKeyExpr;
 
 /// Topics that command the robot.
-pub const COMMAND_TOPICS: [&str; 6] = [
+pub const COMMAND_TOPICS: [&str; 11] = [
     "cmd_vel",
     "safety_stop",
     "estop",
     "controller/stop",
+    "controller/mode",
+    "controller/cmd",
     "follow/enable",
     "planner/goal_pose",
+    "planner/goal",
+    "robot/cmd_vel",
+    "robot/safety_stop",
 ];
 
 /// Topic the recorder writes clock steps to.
@@ -124,6 +129,21 @@ mod tests {
     }
 
     #[test]
+    fn the_controllers_inputs_and_commands_are_held_back() {
+        let names = [
+            "/controller/mode",
+            "/controller/cmd",
+            "/controller/stop",
+            "/planner/goal",
+            "/planner/goal_pose",
+            "/robot/cmd_vel",
+            "/robot/safety_stop",
+        ];
+        let s = select(recorded(&names), &[], &[], &[]);
+        assert!(s.publish.is_empty(), "{s:?}");
+    }
+
+    #[test]
     fn including_a_command_topic_does_not_release_it() {
         for pattern in ["**", "cmd_vel", "planner/*"] {
             let s = select(recorded_commands(), &keys(&[pattern]), &[], &[]);
@@ -151,7 +171,7 @@ mod tests {
 
     #[test]
     fn topics_beside_the_command_topics_are_published() {
-        let names = ["/controller/status", "/planner/goal", "/follow/status"];
+        let names = ["/controller/status", "/planner/plan", "/follow/status"];
         let s = select(recorded(&names), &[], &[], &[]);
         assert_eq!(s.publish.len(), names.len());
     }

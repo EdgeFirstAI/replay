@@ -45,8 +45,18 @@ IGNORE_TOPICS=""
 # WARNING: publishing these on a unit connected to a robot can move it or
 # release a stop. They are held back unless named here, even when TOPICS
 # matches them. Wildcards are not accepted.
-# Accepted values: cmd_vel, safety_stop, estop, controller/stop,
-# follow/enable, planner/goal_pose
+# Accepted values:
+#   cmd_vel
+#   safety_stop
+#   estop
+#   controller/stop
+#   controller/mode
+#   controller/cmd
+#   follow/enable
+#   planner/goal_pose
+#   planner/goal
+#   robot/cmd_vel
+#   robot/safety_stop
 # Example: ALLOW_COMMAND_TOPICS="planner/goal_pose"
 ALLOW_COMMAND_TOPICS=""
 

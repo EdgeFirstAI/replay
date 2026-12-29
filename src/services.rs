@@ -77,6 +77,7 @@ impl ServiceHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::topics::COMMAND_TOPICS;
 
     fn units(topics: &[&str]) -> Vec<String> {
         let topics: Vec<String> = topics.iter().map(|t| t.to_string()).collect();
@@ -132,5 +133,29 @@ mod tests {
     #[test]
     fn a_service_is_stopped_once() {
         assert_eq!(units(&["/camera/h264", "/camera/info"]).len(), 2);
+    }
+    /// Topics that no stopped service publishes and that do not command the
+    /// robot.
+    const HARMLESS: [&str; 1] = ["tf_static"];
+
+    #[test]
+    fn topics_without_a_service_are_held_back_or_harmless() {
+        for (topic, services) in &ServiceHandler::new().services {
+            assert!(
+                !services.is_empty()
+                    || COMMAND_TOPICS.contains(&topic.as_str())
+                    || HARMLESS.contains(&topic.as_str()),
+                "{topic}"
+            );
+        }
+        assert!(HARMLESS.iter().all(|t| !COMMAND_TOPICS.contains(t)));
+    }
+
+    #[test]
+    fn every_command_topic_is_listed() {
+        let handler = ServiceHandler::new();
+        for topic in COMMAND_TOPICS {
+            assert!(handler.services.contains_key(topic), "{topic}");
+        }
     }
 }
