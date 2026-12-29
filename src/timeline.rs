@@ -18,6 +18,9 @@ const CLOCK_STEP_METADATA: &str = "clock_step";
 /// A gap longer than this many typical intervals is shortened to one.
 const LONG_GAP: i128 = 10;
 
+/// Most clock steps between two messages that follow each other in the file.
+const MAX_STEPS: usize = 8;
+
 /// A gap of at most this many nanoseconds is never shortened.
 const SHORTEST_LONG_GAP: i128 = 0;
 
@@ -50,16 +53,26 @@ impl ClockStep {
         step
     }
 
-    /// Whether a message logged at `log_time` came after this step.
-    /// `previous` is the log time of the message before it on the same topic.
-    fn precedes(&self, log_time: u64, previous: Option<u64>) -> bool {
-        let half = self.step.unsigned_abs() / 2;
+    /// Whether a message logged at `log_time` can have come before this step.
+    fn allows_before(&self, log_time: u64) -> bool {
         if self.step >= 0 {
-            log_time >= self.before.saturating_add(half)
+            log_time < self.before.saturating_add(self.half())
         } else {
-            log_time >= self.after.saturating_sub(half)
-                && (log_time > self.before || previous.is_some_and(|p| log_time < p))
+            log_time <= self.before
         }
+    }
+
+    /// Whether a message logged at `log_time` can have come after this step.
+    fn allows_after(&self, log_time: u64) -> bool {
+        if self.step >= 0 {
+            log_time >= self.before.saturating_add(self.half())
+        } else {
+            log_time >= self.after.saturating_sub(self.half())
+        }
+    }
+
+    fn half(&self) -> u64 {
+        self.step.unsigned_abs() / 2
     }
 }
 
@@ -67,7 +80,7 @@ impl ClockStep {
 /// not take part in the timeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Entry {
-    topic: Option<usize>,
+    topic: Option<u16>,
     log_time: u64,
     published: bool,
 }
@@ -140,83 +153,98 @@ impl Timeline {
 
 /// Log times on the recorder's clock as it ran before the first step.
 fn continuous_times(entries: &[Entry], steps: &[ClockStep]) -> Vec<i128> {
-    #[derive(Clone, Copy)]
-    struct Topic {
-        steps: usize,
-        previous: Option<u64>,
-    }
-
-    let mut total = vec![0i128];
-    for step in steps {
-        total.push(total[total.len() - 1] + i128::from(step.step));
-    }
-
-    let mut topics: HashMap<usize, Topic> = HashMap::new();
-    let mut reached = 0;
+    let mut clock = Clock::new(steps);
+    let mut previous: HashMap<u16, i128> = HashMap::new();
     let mut latest = None;
     entries
         .iter()
         .map(|entry| {
-            let Some(id) = entry.topic else {
-                return i128::from(entry.log_time) - total[reached];
-            };
-            let topic = topics.entry(id).or_insert_with(|| Topic {
-                steps: latest.map_or(0, |latest| {
-                    steps_before(entry.log_time, latest, reached, steps, &total)
-                }),
-                previous: None,
-            });
-            while steps
-                .get(topic.steps)
-                .is_some_and(|s| s.precedes(entry.log_time, topic.previous))
-            {
-                topic.steps += 1;
+            let previous_on_topic = entry.topic.and_then(|id| previous.get(&id).copied());
+            let time = clock.time(entry.log_time, latest, previous_on_topic);
+            if let Some(id) = entry.topic {
+                previous.insert(id, time);
+                latest = Some(time);
             }
-            topic.previous = Some(entry.log_time);
-            reached = reached.max(topic.steps);
-            let time = i128::from(entry.log_time) - total[topic.steps];
-            latest = Some(time);
             time
         })
         .collect()
 }
 
-/// Number of steps before the first message of a topic: of the numbers its
-/// log time allows, the one that places it closest to `latest`, the time of
-/// the message before it in the file, and then the one closest to `reached`.
-/// `total` holds the sum of the steps before each number.
-fn steps_before(
-    log_time: u64,
-    latest: i128,
-    reached: usize,
-    steps: &[ClockStep],
-    total: &[i128],
-) -> usize {
-    let half = |step: &ClockStep| step.step.unsigned_abs() / 2;
-    (0..=steps.len())
-        .filter(|count| {
-            let after_last = count.checked_sub(1).is_none_or(|last| {
-                log_time >= steps[last].after.saturating_sub(half(&steps[last]))
-            });
-            let before_next = steps
-                .get(*count)
-                .is_none_or(|next| log_time < next.before.saturating_add(half(next)));
-            after_last && before_next
-        })
-        .min_by_key(|count| {
-            let time = i128::from(log_time) - total[*count];
-            (time.abs_diff(latest), count.abs_diff(reached))
-        })
-        .unwrap_or(reached)
+/// The recorder's clock with its steps.
+struct Clock<'a> {
+    steps: &'a [ClockStep],
+    /// Sum of the steps before each number of steps.
+    total: Vec<i128>,
+    /// Number of steps before the last message.
+    passed: usize,
 }
 
-/// Median gap between consecutive messages of each topic.
-fn typical_intervals(entries: &[Entry], times: &[i128]) -> HashMap<usize, i128> {
-    let mut previous: HashMap<usize, i128> = HashMap::new();
-    let mut gaps: HashMap<usize, Vec<i128>> = HashMap::new();
-    for (entry, time) in entries.iter().zip(times) {
-        let Some(id) = entry.topic else { continue };
-        if let Some(previous) = previous.insert(id, *time) {
+impl<'a> Clock<'a> {
+    fn new(steps: &'a [ClockStep]) -> Self {
+        let mut sum = 0;
+        let sums = steps.iter().map(|step| {
+            sum += i128::from(step.step);
+            sum
+        });
+        Self {
+            steps,
+            total: std::iter::once(0).chain(sums).collect(),
+            passed: 0,
+        }
+    }
+
+    /// Continuous time of a message logged at `log_time`. `latest` is the
+    /// time of the message before it in the file, and `previous` that of the
+    /// one before it on its topic.
+    ///
+    /// Of the numbers of steps that its log time allows, up to [`MAX_STEPS`]
+    /// away from that of the last message, it takes the one that places the
+    /// message closest to `latest` and not before `previous`.
+    fn time(&mut self, log_time: u64, latest: Option<i128>, previous: Option<i128>) -> i128 {
+        let first = self.passed.saturating_sub(MAX_STEPS);
+        let last = (self.passed + MAX_STEPS).min(self.steps.len());
+        let time = |count: usize| i128::from(log_time) - self.total[count];
+        let passed = (first..=last)
+            .filter(|count| {
+                let after_last = count
+                    .checked_sub(1)
+                    .is_none_or(|i| self.steps[i].allows_after(log_time));
+                let before_next = self
+                    .steps
+                    .get(*count)
+                    .is_none_or(|step| step.allows_before(log_time));
+                after_last && before_next
+            })
+            .min_by_key(|count| {
+                let distance = latest.map_or(0, |latest| (time(*count) - latest).abs());
+                let back = previous.map_or(0, |previous| (previous - time(*count)).max(0));
+                (distance + back, count.abs_diff(self.passed))
+            });
+        self.passed = passed.unwrap_or(self.passed);
+        i128::from(log_time) - self.total[self.passed]
+    }
+}
+
+/// Playback order of the messages that take part in the timeline.
+fn by_time(entries: &[Entry], times: &[i128]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..entries.len())
+        .filter(|i| entries[*i].topic.is_some())
+        .collect();
+    order.sort_by_key(|i| times[*i]);
+    order
+}
+
+/// Median gap between the messages of each topic, with the messages in the
+/// order `order`.
+fn typical_intervals(entries: &[Entry], times: &[i128], order: &[usize]) -> HashMap<u16, i128> {
+    let mut previous: HashMap<u16, i128> = HashMap::new();
+    let mut gaps: HashMap<u16, Vec<i128>> = HashMap::new();
+    for i in order {
+        let Some(id) = entries[*i].topic else {
+            continue;
+        };
+        let time = times[*i];
+        if let Some(previous) = previous.insert(id, time) {
             gaps.entry(id).or_default().push(time - previous);
         }
     }
@@ -232,13 +260,9 @@ fn typical_intervals(entries: &[Entry], times: &[i128]) -> HashMap<usize, i128> 
 /// Shortens the long gaps of `times`. A topic without a typical interval uses
 /// the longest one of the other topics.
 fn shorten_long_gaps(entries: &[Entry], times: &mut [i128]) {
-    let typical = typical_intervals(entries, times);
+    let order = by_time(entries, times);
+    let typical = typical_intervals(entries, times, &order);
     let longest = typical.values().max().copied();
-
-    let mut order: Vec<usize> = (0..entries.len())
-        .filter(|i| entries[*i].topic.is_some())
-        .collect();
-    order.sort_by_key(|i| times[*i]);
 
     let mut previous = None;
     let mut removed = 0;
@@ -262,7 +286,7 @@ fn shorten_long_gaps(entries: &[Entry], times: &mut [i128]) {
 /// Moves each message that is earlier than the one before it on its topic to
 /// the latest time of the messages before it in the file.
 fn keep_topic_order(entries: &[Entry], times: &mut [i128]) {
-    let mut previous: HashMap<usize, i128> = HashMap::new();
+    let mut previous: HashMap<u16, i128> = HashMap::new();
     let mut latest = i128::MIN;
     for (entry, time) in entries.iter().zip(times) {
         let Some(id) = entry.topic else { continue };
@@ -276,17 +300,17 @@ fn keep_topic_order(entries: &[Entry], times: &mut [i128]) {
 
 /// Numbers topics in the order they are first seen.
 #[derive(Default)]
-struct TopicIds(HashMap<String, usize>);
+struct TopicIds(HashMap<String, u16>);
 
 impl TopicIds {
-    fn id(&mut self, topic: &str) -> Option<usize> {
+    fn id(&mut self, topic: &str) -> Option<u16> {
         if relative(topic) == CLOCK_STEP_TOPIC {
             return None;
         }
         if let Some(id) = self.0.get(topic) {
             return Some(*id);
         }
-        let id = self.0.len();
+        let id = u16::try_from(self.0.len()).ok()?;
         self.0.insert(topic.to_owned(), id);
         Some(id)
     }
@@ -388,7 +412,7 @@ mod tests {
     use super::*;
     use crate::testing::{clock_step_metadata, Recording, MS, SEC, T0};
 
-    fn entries(messages: &[(usize, u64)]) -> Vec<Entry> {
+    fn entries(messages: &[(u16, u64)]) -> Vec<Entry> {
         messages
             .iter()
             .map(|(topic, log_time)| Entry {
@@ -399,7 +423,7 @@ mod tests {
             .collect()
     }
 
-    fn regular(topic: usize, start: u64, interval: u64, count: u64) -> Vec<(usize, u64)> {
+    fn regular(topic: u16, start: u64, interval: u64, count: u64) -> Vec<(u16, u64)> {
         (0..count).map(|i| (topic, start + i * interval)).collect()
     }
 
@@ -450,7 +474,7 @@ mod tests {
             (1, T0),
         ]);
         let times: Vec<_> = messages.iter().map(|e| i128::from(e.log_time)).collect();
-        let typical = typical_intervals(&messages, &times);
+        let typical = typical_intervals(&messages, &times, &by_time(&messages, &times));
         assert_eq!(typical.get(&0), Some(&i128::from(100 * MS)));
         assert_eq!(typical.get(&1), None);
     }
@@ -583,6 +607,81 @@ mod tests {
         messages.extend(regular(0, T0 + 105 * SEC, SEC, 5));
         let t = Timeline::new(&entries(&messages), &[step(T0 + 99 * SEC, size)]);
         assert_eq!(t.offset(0, 5), 9 * SEC);
+    }
+
+    #[test]
+    fn two_steps_back_are_each_taken_out_where_they_happened() {
+        let back = |t: u64, seconds: u64| t - seconds * SEC;
+        let mut messages = regular(0, T0, 100 * MS, 10);
+        messages.extend(regular(0, back(T0 + SEC, 10), 100 * MS, 50));
+        messages.extend(regular(0, back(T0 + 6 * SEC, 20), 100 * MS, 50));
+        let steps = [
+            step(T0 + 950 * MS, -10 * SEC as i64),
+            step(back(T0 + 5950 * MS, 10), -10 * SEC as i64),
+        ];
+        let t = Timeline::new(&entries(&messages), &steps);
+        assert_eq!(
+            offsets(&t),
+            (0..110).map(|i| i * 100 * MS).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn steps_back_of_little_more_than_a_second_are_taken_out() {
+        for size in [1001 * MS, 1400 * MS, 2500 * MS] {
+            let mut messages = regular(0, T0, 100 * MS, 10);
+            messages.extend(regular(0, T0 + 1000 * MS - size, 100 * MS, 50));
+            let step = step(T0 + 999 * MS, -(size as i64));
+            let t = Timeline::new(&entries(&messages), &[step]);
+            assert_eq!(
+                offsets(&t),
+                (0..60).map(|i| i * 100 * MS).collect::<Vec<_>>(),
+                "step of {size} ns"
+            );
+        }
+    }
+
+    #[test]
+    fn messages_out_of_order_do_not_pass_a_later_step() {
+        let mut messages = regular(0, T0, 100 * MS, 20);
+        messages.swap(3, 4);
+        messages.extend(regular(0, T0 + 2000 * MS - 10 * SEC, 100 * MS, 5));
+        let step = step(T0 + 1950 * MS, -10 * SEC as i64);
+        let t = Timeline::new(&entries(&messages), &[step]);
+        let mut expected: Vec<_> = (0..25).map(|i| i * 100 * MS).collect();
+        expected[4] = 400 * MS;
+        expected[3] = 400 * MS;
+        assert_eq!(offsets(&t), expected);
+    }
+
+    #[test]
+    fn a_slow_topic_passes_a_step_with_the_others() {
+        let size = 10 * SEC;
+        let mut messages = regular(0, T0, 100 * MS, 10);
+        messages.insert(1, (1, T0));
+        messages.extend(regular(0, T0 + SEC - size, 100 * MS, 290));
+        messages.push((1, T0 + 30 * SEC - size));
+        let t = Timeline::new(&entries(&messages), &[step(T0 + 950 * MS, -(size as i64))]);
+        assert_eq!(t.offset(0, messages.len() - 1), 30 * SEC);
+    }
+
+    #[test]
+    fn many_steps_are_read_at_once() {
+        let steps = vec![step(T0 + SEC, 1); 200_000];
+        let messages = entries(&regular(0, T0, MS, 200_000));
+        let start = std::time::Instant::now();
+        Timeline::new(&messages, &steps);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn the_typical_interval_does_not_depend_on_the_file_order() {
+        let mut messages = Vec::new();
+        for start in [T0, T0 + 3600 * SEC] {
+            messages.extend([1, 0, 3, 2, 5, 4].map(|i| (0, start + i * 100 * MS)));
+        }
+        let t = Timeline::new(&entries(&messages), &[]);
+        assert_eq!(t.offset(1, 7), 600 * MS);
     }
 
     #[test]
