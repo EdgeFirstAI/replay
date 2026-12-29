@@ -3,7 +3,9 @@
 
 //! CLI argument parsing and Zenoh configuration.
 
+use crate::topics::{publish_key, relative, COMMAND_TOPICS};
 use clap::Parser;
+use log::warn;
 use serde_json::json;
 use std::path::PathBuf;
 use tracing::level_filters::LevelFilter;
@@ -39,13 +41,13 @@ pub struct Args {
     pub replay_speed: f64,
 
     /// Zenoh topic for synthesized CameraFrame (decoder-native NV12 dma-buf)
-    #[arg(long, default_value = "rt/camera/frame")]
+    #[arg(long, default_value = "camera/frame", value_parser = parse_output_topic)]
     pub dma_topic: String,
 
     /// Zenoh topic for hal-decoded RGBA sensor_msgs/Image output (e.g.
-    /// `rt/camera/image`). Empty disables this side channel; the camera-native
+    /// `camera/image`). Empty disables this side channel; the camera-native
     /// CameraFrame publish on `--dma-topic` is unaffected.
-    #[arg(long, env = "CAMERA_IMAGE_TOPIC", default_value = "")]
+    #[arg(long, env = "CAMERA_IMAGE_TOPIC", default_value = "", value_parser = parse_output_topic)]
     pub camera_image_topic: String,
 
     /// Number of RGBA destination buffers pre-allocated for the hal image
@@ -61,7 +63,7 @@ pub struct Args {
     #[arg(short, long)]
     pub one_shot: bool,
 
-    /// Stop system services before replay
+    /// Stop the system services that publish the replayed topics
     #[arg(short, long)]
     pub system: bool,
 
@@ -72,6 +74,17 @@ pub struct Args {
     /// Zenoh topics to ignore during replay (space-delimited)
     #[arg(short, long, env = "IGNORE_TOPICS", required = false, value_delimiter = ' ', value_parser = parse_topics)]
     pub ignore_topics: Vec<Option<OwnedKeyExpr>>,
+
+    /// Topics that command the robot to publish as well (space-delimited).
+    /// They are held back unless named here: cmd_vel, safety_stop, estop,
+    /// controller/stop, follow/enable, planner/goal_pose
+    #[arg(long, env = "ALLOW_COMMAND_TOPICS", value_delimiter = ' ', value_parser = parse_command_topic)]
+    pub allow_command_topics: Vec<Option<String>>,
+
+    /// Shift message stamps and sample timestamps by one fixed amount per
+    /// loop, so that the recording starts at the current time
+    #[arg(long, env = "RESTAMP")]
+    pub restamp: bool,
 
     /// Application log level
     #[arg(long, env = "RUST_LOG", default_value = "info")]
@@ -117,19 +130,62 @@ fn parse_topics(topics: &str) -> Result<Option<OwnedKeyExpr>, String> {
     if topics.is_empty() {
         return Ok(None);
     }
-    let mut topic = topics.to_owned();
-    if topic.starts_with("/") {
-        topic = "rt".to_owned() + &topic;
-    }
-    match OwnedKeyExpr::autocanonize(topic) {
+    match OwnedKeyExpr::autocanonize(relative(topics).to_owned()) {
         Ok(v) => Ok(Some(v)),
         Err(_) => Err(format!("Could not parse topic: {topics}")),
+    }
+}
+
+/// Parses one of [`COMMAND_TOPICS`]. An empty string is `Ok(None)`.
+fn parse_command_topic(topic: &str) -> Result<Option<String>, String> {
+    if topic.is_empty() {
+        return Ok(None);
+    }
+    let name = relative(topic);
+    if COMMAND_TOPICS.contains(&name) {
+        Ok(Some(name.to_owned()))
+    } else {
+        Err(format!("expected one of: {}", COMMAND_TOPICS.join(", ")))
+    }
+}
+
+/// Parses the topic of a generated stream. An empty string is kept.
+fn parse_output_topic(topic: &str) -> Result<String, String> {
+    if topic.is_empty() {
+        return Ok(String::new());
+    }
+    let key = publish_key(topic).ok_or_else(|| format!("'{topic}' is not a topic name"))?;
+    if COMMAND_TOPICS.contains(&key.as_str()) {
+        return Err(format!("'{key}' commands the robot"));
+    }
+    Ok(key.to_string())
+}
+
+/// System hostname used as the Zenoh session namespace.
+fn zenoh_namespace() -> String {
+    let raw = nix::unistd::gethostname()
+        .map(|h| h.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    zenoh_namespace_from(raw)
+}
+
+/// `raw`, or `localhost` when it is not a single key segment.
+fn zenoh_namespace_from(raw: String) -> String {
+    if raw.is_empty() || raw.contains('/') {
+        warn!("system hostname `{raw}` is empty or contains '/', using \"localhost\"");
+        "localhost".into()
+    } else {
+        raw
     }
 }
 
 impl From<Args> for Config {
     fn from(args: Args) -> Self {
         let mut config = Config::default();
+
+        config
+            .insert_json5("namespace", &json!(zenoh_namespace()).to_string())
+            .unwrap();
 
         config
             .insert_json5("mode", &json!(args.mode).to_string())
@@ -158,5 +214,84 @@ impl From<Args> for Config {
             .unwrap();
 
         config
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(options: &[&str]) -> Result<Args, clap::Error> {
+        Args::try_parse_from(["edgefirst-replay", "a.mcap"].iter().chain(options))
+    }
+
+    fn names(topics: &[Option<OwnedKeyExpr>]) -> Vec<&str> {
+        topics.iter().flatten().map(|t| t.as_str()).collect()
+    }
+
+    #[test]
+    fn defaults_hold_command_topics_and_keep_recorded_times() {
+        let args = parse(&[]).unwrap();
+        assert!(args.allow_command_topics.is_empty());
+        assert!(!args.restamp);
+        assert_eq!(args.dma_topic, "camera/frame");
+        assert_eq!(args.camera_image_topic, "");
+    }
+
+    #[test]
+    fn topics_are_accepted_with_and_without_the_leading_slash() {
+        let args = parse(&["--topics", "/camera/** imu", "--ignore-topics", "/tf"]).unwrap();
+        assert_eq!(names(&args.topics), ["camera/**", "imu"]);
+        assert_eq!(names(&args.ignore_topics), ["tf"]);
+        let args = parse(&["--dma-topic=/a/b", "--camera-image-topic=/c"]).unwrap();
+        assert_eq!(args.dma_topic, "a/b");
+        assert_eq!(args.camera_image_topic, "c");
+    }
+
+    #[test]
+    fn empty_topic_lists_are_accepted() {
+        let args = parse(&["--topics=", "--ignore-topics=", "--allow-command-topics="]).unwrap();
+        assert!(names(&args.topics).is_empty());
+        assert!(names(&args.ignore_topics).is_empty());
+        assert_eq!(args.allow_command_topics.iter().flatten().count(), 0);
+    }
+
+    #[test]
+    fn command_topics_are_released_by_name_only() {
+        let args = parse(&["--allow-command-topics", "cmd_vel /planner/goal_pose"]).unwrap();
+        let released: Vec<_> = args.allow_command_topics.iter().flatten().collect();
+        assert_eq!(released, ["cmd_vel", "planner/goal_pose"]);
+        for other in ["**", "planner/*", "odom", "all"] {
+            assert!(
+                parse(&["--allow-command-topics", other]).is_err(),
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn generated_streams_cannot_use_a_command_topic_or_a_wildcard() {
+        for option in ["--dma-topic", "--camera-image-topic"] {
+            for topic in ["cmd_vel", "/planner/goal_pose", "camera/*", "a//b"] {
+                assert!(parse(&[option, topic]).is_err(), "{option} {topic}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_session_is_namespaced_by_the_hostname() {
+        let hostname = nix::unistd::gethostname().unwrap();
+        let config = Config::from(parse(&[]).unwrap());
+        assert_eq!(
+            config.get_json("namespace").unwrap(),
+            json!(hostname.to_string_lossy()).to_string()
+        );
+    }
+
+    #[test]
+    fn unusable_hostnames_fall_back() {
+        assert_eq!(zenoh_namespace_from("unit-1".into()), "unit-1");
+        assert_eq!(zenoh_namespace_from(String::new()), "localhost");
+        assert_eq!(zenoh_namespace_from("a/b".into()), "localhost");
     }
 }

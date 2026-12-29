@@ -1,0 +1,181 @@
+// Copyright 2026 Au-Zone Technologies Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Synthetic recordings and loopback Zenoh sessions for the tests.
+
+use mcap::{
+    records::{MessageHeader, Metadata},
+    Channel, Schema, WriteOptions, Writer,
+};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    io::Cursor,
+    net::TcpListener,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use zenoh::{
+    handlers::FifoChannelHandler, pubsub::Subscriber, sample::Sample, Config, Session, Wait,
+};
+
+pub const MS: u64 = 1_000_000;
+pub const SEC: u64 = 1_000_000_000;
+/// Log time of the first message of the synthetic recordings.
+pub const T0: u64 = 1_700_000_000 * SEC;
+
+pub const HEADER_DEFINITION: &str = "===\nMSG: std_msgs/Header\n\
+     builtin_interfaces/Time stamp\nstring frame_id\n";
+
+/// An MCAP file written in memory.
+pub struct Recording {
+    out: Writer<Cursor<Vec<u8>>>,
+}
+
+impl Recording {
+    pub fn new() -> Self {
+        Self {
+            out: WriteOptions::new()
+                .compression(None)
+                .create(Cursor::new(Vec::new()))
+                .unwrap(),
+        }
+    }
+
+    pub fn message(&mut self, channel_id: u16, log_time: u64, publish_time: u64, data: &[u8]) {
+        let header = MessageHeader {
+            channel_id,
+            sequence: 0,
+            log_time,
+            publish_time,
+        };
+        self.out.write_to_known_channel(&header, data).unwrap();
+    }
+
+    pub fn json(&mut self, topic: &str, log_time: u64, text: &str) {
+        let id = self
+            .out
+            .add_channel(0, topic, "json", &BTreeMap::new())
+            .unwrap();
+        self.message(id, log_time, log_time, text.as_bytes());
+    }
+
+    /// A CDR channel whose messages hold a header with a stamp.
+    pub fn stamped_channel(&mut self, topic: &str) -> u16 {
+        let definition = format!("std_msgs/Header header\n{HEADER_DEFINITION}");
+        let schema = self
+            .out
+            .add_schema("test_msgs/msg/Stamped", "ros2msg", definition.as_bytes())
+            .unwrap();
+        self.out
+            .add_channel(schema, topic, "cdr", &BTreeMap::new())
+            .unwrap()
+    }
+
+    pub fn metadata(&mut self, metadata: Metadata) {
+        self.out.write_metadata(&metadata).unwrap();
+    }
+
+    pub fn finish(mut self) -> Vec<u8> {
+        self.out.finish().unwrap();
+        self.out.into_inner().into_inner()
+    }
+
+    /// The file as it is before its summary and end are written.
+    pub fn truncated(mut self) -> Vec<u8> {
+        self.out.flush().unwrap();
+        self.out.into_inner().into_inner()
+    }
+}
+
+/// CDR bytes of a message on a [`Recording::stamped_channel`].
+pub fn stamped(nanos: u64) -> Vec<u8> {
+    let mut data = vec![0, 1, 0, 0];
+    data.extend(((nanos / SEC) as u32).to_le_bytes());
+    data.extend(((nanos % SEC) as u32).to_le_bytes());
+    data.extend([1, 0, 0, 0, 0]);
+    data
+}
+
+/// Stamp of a message made by [`stamped`].
+pub fn stamp_of(data: &[u8]) -> u64 {
+    let word = |at: usize| u64::from(u32::from_le_bytes(data[at..at + 4].try_into().unwrap()));
+    word(4) * SEC + word(8)
+}
+
+pub fn clock_step_metadata(before: u64, step: i64) -> Metadata {
+    let after = before.checked_add_signed(step).unwrap();
+    let values = [
+        ("log_time_before", before.to_string()),
+        ("log_time_after", after.to_string()),
+        ("step_ns", step.to_string()),
+        ("monotonic_ns", "1".to_string()),
+    ];
+    Metadata {
+        name: "clock_step".into(),
+        metadata: values.map(|(k, v)| (k.to_string(), v)).into(),
+    }
+}
+
+pub fn channel(topic: &str, schema: &str, definition: &str) -> Channel<'static> {
+    Channel {
+        id: 1,
+        topic: topic.into(),
+        schema: Some(Arc::new(Schema {
+            id: 1,
+            name: schema.into(),
+            encoding: "ros2msg".into(),
+            data: Cow::Owned(definition.as_bytes().to_vec()),
+        })),
+        message_encoding: "cdr".into(),
+        metadata: BTreeMap::new(),
+    }
+}
+
+/// Two sessions connected over the loopback interface only.
+pub struct Loopback {
+    /// Session in the namespace `unit`.
+    pub replay: Session,
+    /// Session without a namespace.
+    pub observer: Session,
+}
+
+impl Loopback {
+    pub fn open() -> Self {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port();
+        let endpoint = format!("[\"tcp/127.0.0.1:{port}\"]");
+        let open = |settings: &[(&str, &str)]| {
+            let mut config = Config::default();
+            let isolated = [
+                ("scouting/multicast/enabled", "false"),
+                ("scouting/gossip/enabled", "false"),
+            ];
+            for (key, value) in isolated.iter().chain(settings) {
+                config.insert_json5(key, value).unwrap();
+            }
+            zenoh::open(config).wait().unwrap()
+        };
+        let replay = open(&[("listen/endpoints", &endpoint), ("namespace", "\"unit\"")]);
+        let observer = open(&[("listen/endpoints", "[]"), ("connect/endpoints", &endpoint)]);
+        Self { replay, observer }
+    }
+
+    /// Subscribes the observer to everything and waits until it receives.
+    pub fn observe(&self) -> Subscriber<FifoChannelHandler<Sample>> {
+        const PROBE: &str = "probe";
+        let subscriber = self.observer.declare_subscriber("**").wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline, "the sessions did not connect");
+            self.replay.put(PROBE, "").wait().unwrap();
+            if let Ok(Some(_)) = subscriber.recv_timeout(Duration::from_millis(50)) {
+                break;
+            }
+        }
+        while let Ok(Some(_)) = subscriber.recv_timeout(Duration::from_millis(200)) {}
+        subscriber
+    }
+}

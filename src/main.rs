@@ -5,7 +5,13 @@
 
 mod args;
 mod image_publish;
+mod output;
+mod restamp;
 mod services;
+#[cfg(test)]
+mod testing;
+mod timeline;
+mod topics;
 mod video_decode;
 
 use args::Args;
@@ -20,12 +26,13 @@ use edgefirst_schemas::{
 use edgefirst_tensor::{DType, PixelFormat, PixelLayout, TensorMemory};
 use image_publish::HalImagePublisher;
 use log::{debug, error, info, warn};
-use mcap::Message;
+use mcap::{read::Options, Message, MessageStream, Summary};
 use memmap2::Mmap;
+use output::Output;
+use restamp::Restamper;
 use services::ServiceHandler;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
-use std::thread::sleep;
 use std::{
     collections::HashSet,
     error::Error,
@@ -36,18 +43,17 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::{Duration, Instant},
+    thread::sleep,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use timeline::Timeline;
+use topics::Selection;
 use tracing::{info_span, instrument};
 use tracing_subscriber::{layer::SubscriberExt as _, Layer as _, Registry};
 use tracy_client::{frame_mark, secondary_frame_mark};
 use video_decode::{JpegStream, VideoDecoder};
 use videostream::frame::Frame;
-use zenoh::{
-    bytes::{Encoding, ZBytes},
-    key_expr::{KeyExpr, OwnedKeyExpr},
-    Session, Wait,
-};
+use zenoh::{bytes::Encoding, key_expr::OwnedKeyExpr, time::TimestampId, Session, Wait};
 
 const SCHEMA_DMA_BUFFER: &str = "edgefirst_msgs/msg/DmaBuffer";
 const SCHEMA_CAMERA_FRAME: &str = "edgefirst_msgs/msg/CameraFrame";
@@ -67,71 +73,74 @@ fn map_mcap<P: AsRef<Path>>(p: P) -> Result<Mmap, String> {
     }
 }
 
-fn get_topics(mapped: &Mmap) -> HashSet<String> {
-    let mut topics = HashSet::new();
-
-    if let Ok(Some(summary)) = mcap::Summary::read(mapped) {
-        for c in summary.channels.values() {
-            let topic = c.topic.clone();
-            topics.insert(topic);
-        }
-
+fn get_topics(data: &[u8], summary: Option<&Summary>) -> HashSet<String> {
+    if let Some(summary) = summary {
+        let topics: HashSet<String> = summary.channels.values().map(|c| c.topic.clone()).collect();
         if !topics.is_empty() {
             return topics;
         }
     }
     // Didn't find topics in summary, proceed to find topics by looping
     // through all the messages
-    let msg_stream = match mcap::MessageStream::new(mapped) {
-        Ok(v) => v,
+    match messages(data) {
+        Ok(messages) => messages.map(|m| m.channel.topic.clone()).collect(),
         Err(e) => {
             error!("Could not parse mcap file: {:?}", e);
-            return topics;
+            HashSet::new()
         }
-    };
-    for message in msg_stream {
-        let message = match message {
-            Ok(v) => v,
-            Err(e) => {
-                error!("Could not parse mcap message: {:?}", e);
-                continue;
-            }
-        };
-        let topic = message.channel.topic.clone();
-        topics.insert(topic);
     }
-    topics
 }
 
-fn filter_topic(
-    include_topics: &[OwnedKeyExpr],
-    ignore_topics: &[OwnedKeyExpr],
-    mcap_topic: &str,
-) -> bool {
-    let topic = "rt".to_owned() + mcap_topic;
-    let topic = KeyExpr::autocanonize(topic).unwrap_or_else(|_| {
-        panic!("mcap topic {mcap_topic} cannot be converted to valid zenoh topic")
-    });
-    let mut to_publish = include_topics.is_empty();
-
-    for t in include_topics {
-        if t.includes(&topic) {
-            to_publish = true;
-            break;
-        }
-    }
-
-    for t in ignore_topics {
-        if t.includes(&topic) {
-            to_publish = false;
-            break;
-        }
-    }
-
-    to_publish
+/// Readable messages in file order. The end of the file may be missing.
+fn messages(data: &[u8]) -> mcap::McapResult<impl Iterator<Item = Message<'static>> + '_> {
+    let stream = MessageStream::new_with_options(data, Options::IgnoreEndMagic.into())?;
+    Ok(stream.filter_map(|message| {
+        message
+            .inspect_err(|e| error!("Could not parse mcap message: {:?}", e))
+            .ok()
+    }))
 }
 
-const INIT_TIME_VAL: u64 = 0;
+fn select_topics(args: &Args, recorded: HashSet<String>) -> Selection {
+    let include: Vec<OwnedKeyExpr> = args.topics.iter().flatten().cloned().collect();
+    let ignore: Vec<OwnedKeyExpr> = args.ignore_topics.iter().flatten().cloned().collect();
+    let released: Vec<String> = args
+        .allow_command_topics
+        .iter()
+        .flatten()
+        .cloned()
+        .collect();
+
+    info!("Publishing topics: {:?}", include);
+    info!("Ignoring topics: {:?}", ignore);
+    if !released.is_empty() {
+        warn!(
+            "Recorded commands can move the robot, publishing allowed on: {}",
+            released.join(", ")
+        );
+    }
+
+    let selection = topics::select(recorded, &include, &ignore, &released);
+    for topic in &selection.held_back {
+        info!("Holding back {topic}, which commands the robot");
+    }
+    for topic in &selection.invalid {
+        warn!("Not publishing {topic}, which is not a valid topic name");
+    }
+    info!("Topics to publish: {:#?}", selection.publish.keys());
+    selection
+}
+
+fn unix_nanos(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// Nanoseconds to add to `from` to get `to`.
+fn offset_between(from: u64, to: u64) -> i64 {
+    let offset = i128::from(to) - i128::from(from);
+    offset.clamp(i64::MIN.into(), i64::MAX.into()) as i64
+}
 
 fn main() {
     let args = Args::parse();
@@ -168,9 +177,10 @@ fn main() {
     };
     info!("Opened MCAP file {:?}", args.mcap);
 
-    if args.list {
-        let topics = get_topics(&mapped);
+    let summary = Summary::read(&mapped).ok().flatten();
+    let topics = get_topics(&mapped, summary.as_ref());
 
+    if args.list {
         if topics.is_empty() {
             println!("Did not find any topics in MCAP");
             return;
@@ -190,8 +200,36 @@ fn main() {
     })
     .expect("Error setting Ctrl-C handler");
 
-    let topics: Vec<OwnedKeyExpr> = args.topics.iter().flatten().cloned().collect();
-    let ignore_topics: Vec<OwnedKeyExpr> = args.ignore_topics.iter().flatten().cloned().collect();
+    let selection = select_topics(&args, topics);
+
+    let service_handler = ServiceHandler::new();
+    if args.system {
+        info!("Stopping system services before replay");
+        service_handler.stop_services(selection.publish.keys());
+    } else {
+        info!("Keeping system services running");
+    }
+
+    let session = zenoh::open(args.clone()).wait().unwrap();
+    if let Err(e) = replay(&args, &mapped, summary.as_ref(), &selection, &session, &run) {
+        error!("Could not parse mcap file: {:?}", e);
+    }
+}
+
+/// Publishes the selected topics of a recording on `session` until `run` is
+/// cleared, or once with `--one-shot`.
+fn replay(
+    args: &Args,
+    data: &[u8],
+    summary: Option<&Summary>,
+    selection: &Selection,
+    session: &Session,
+    run: &AtomicBool,
+) -> mcap::McapResult<()> {
+    let timeline = Timeline::read(data, summary)?;
+    let timestamp_id = TimestampId::from(session.zid());
+    let src_pid = process::id();
+    let mut restamper = Restamper::default();
 
     // Hal-backed RGBA image publisher. Lives across replay-loop restarts;
     // its pre-allocated destination ring and inode-keyed source cache are
@@ -205,84 +243,29 @@ fn main() {
         ))
     };
 
-    info!("Publishing topics: {:?}", topics);
-    info!("Ignoring topics: {:?}", ignore_topics);
-
-    let topics_to_publish: HashSet<_> = get_topics(&mapped)
-        .into_iter()
-        .filter(|t| filter_topic(&topics, &ignore_topics, t))
-        .collect();
-    info!(
-        "Found the following topics to publish: {:#?}",
-        topics_to_publish
-    );
-
-    let service_handler = ServiceHandler::new();
-    if args.system {
-        info!("Stopping system services before replay");
-        service_handler.stop_services(&topics_to_publish);
-    } else {
-        info!("Keeping system services running");
-    }
-
-    let session = zenoh::open(args.clone()).wait().unwrap();
-    let src_pid = process::id();
-
     loop {
-        let msg_stream = match mcap::MessageStream::new(&mapped) {
-            Ok(v) => v,
-            Err(e) => {
-                error!("Could not parse mcap file: {:?}", e);
-                return;
-            }
-        };
-        info!("Parsed MCAP file {:?}", args.mcap);
+        info!("Replaying MCAP file {:?}", args.mcap);
 
         let mut has_h264 = false;
-
-        let msg_stream = msg_stream.filter(|message| {
-            let message = match message {
-                Ok(v) => v,
-                Err(e) => {
-                    error!("Could not parse mcap message: {:?}", e);
-                    return false;
-                }
-            };
-            topics_to_publish.contains(&message.channel.topic)
-        });
-
-        let mut first_msg_time = INIT_TIME_VAL;
-        let mut start = Instant::now();
-
+        let mut first: Option<Start> = None;
         let mut video_decoder: Option<VideoDecoder> = None;
         let mut jpeg_stream: Option<JpegStream> = None;
         let mut frame_seq = 0u64;
         let mut frame_cdr = Vec::new();
 
-        for message in msg_stream {
-            if !run.load(Ordering::Relaxed) {
-                return;
-            }
-
-            let message = match message {
-                Ok(v) => v,
-                Err(e) => {
-                    error!("Could not parse mcap message: {:?}", e);
-                    continue;
-                }
+        for (index, mut message) in messages(data)?.enumerate() {
+            let Some(key) = selection.publish.get(&message.channel.topic) else {
+                continue;
             };
-
-            if first_msg_time == INIT_TIME_VAL {
-                start = Instant::now();
-                first_msg_time = message.log_time;
-            } else {
-                let dur = Duration::from_nanos(
-                    ((message.log_time - first_msg_time) as f64 / args.replay_speed) as u64,
-                )
-                .checked_sub(start.elapsed())
-                .unwrap_or_default();
-                sleep(dur);
+            if !run.load(Ordering::Relaxed) {
+                return Ok(());
             }
+
+            let start = first.get_or_insert_with(|| Start::now(index, message.log_time));
+            let due = Duration::from_nanos(timeline.offset(start.index, index));
+            let due = Duration::try_from_secs_f64(due.as_secs_f64() / args.replay_speed)
+                .unwrap_or(Duration::MAX);
+            sleep(due.saturating_sub(start.instant.elapsed()));
 
             let schema = match &message.channel.schema {
                 Some(v) => v.name.clone(),
@@ -294,6 +277,20 @@ fn main() {
                 continue;
             }
 
+            let mut publish_time = message.publish_time;
+            if args.restamp {
+                restamper.shift(
+                    &message.channel,
+                    message.data.to_mut(),
+                    start.restamp_offset,
+                );
+                publish_time = publish_time.saturating_add_signed(start.restamp_offset);
+            }
+            let output = Output {
+                session,
+                timestamp: output::timestamp(publish_time, timestamp_id),
+            };
+
             if schema == "foxglove_msgs/msg/CompressedVideo" {
                 has_h264 = true;
                 stream_h264(
@@ -302,8 +299,8 @@ fn main() {
                     src_pid,
                     &mut frame_seq,
                     &mut frame_cdr,
-                    &args,
-                    &session,
+                    args,
+                    &output,
                     hal_publisher.as_mut(),
                 );
                 args.tracy.then(|| secondary_frame_mark!("h264"));
@@ -317,40 +314,46 @@ fn main() {
                     src_pid,
                     &mut frame_seq,
                     &mut frame_cdr,
-                    &args,
-                    &session,
+                    args,
+                    &output,
                     hal_publisher.as_mut(),
                 );
                 args.tracy.then(|| secondary_frame_mark!("jpeg"));
             }
 
             info_span!("publish").in_scope(|| {
-                let msg = ZBytes::from(message.data.as_ref());
-                let enc = Encoding::APPLICATION_CDR.with_schema(schema.clone());
-
-                match session
-                    .put("rt".to_string() + &message.channel.topic, msg)
-                    .encoding(enc)
-                    .wait()
-                {
-                    Ok(_) => (),
-                    Err(e) => {
-                        error!(
-                            "Error sending message on {}: {:?}",
-                            "rt".to_string() + &message.channel.topic,
-                            e
-                        )
-                    }
+                let encoding = output::encoding(&message.channel.message_encoding, &schema);
+                if let Err(e) = output.put(key, message.data.as_ref(), encoding) {
+                    error!("Error sending message: {e}");
                 }
             });
 
             args.tracy.then(frame_mark);
         }
 
-        if args.one_shot {
-            break;
+        if args.one_shot || !run.load(Ordering::Relaxed) {
+            return Ok(());
         }
         info!("Replay finished, starting over...");
+    }
+}
+
+/// Start of one pass through a recording.
+struct Start {
+    /// Position in the file of the first published message.
+    index: usize,
+    instant: Instant,
+    /// Nanoseconds from the log time of that message to the current time.
+    restamp_offset: i64,
+}
+
+impl Start {
+    fn now(index: usize, log_time: u64) -> Self {
+        Self {
+            index,
+            instant: Instant::now(),
+            restamp_offset: offset_between(log_time, unix_nanos(SystemTime::now())),
+        }
     }
 }
 
@@ -363,7 +366,7 @@ fn stream_h264(
     frame_seq: &mut u64,
     frame_cdr: &mut Vec<u8>,
     args: &Args,
-    session: &Session,
+    output: &Output,
     hal_publisher: Option<&mut HalImagePublisher>,
 ) {
     let video = match FoxgloveCompressedVideo::<&[u8]>::from_cdr(&message.data) {
@@ -409,7 +412,7 @@ fn stream_h264(
         frame_seq,
         frame_cdr,
         &args.dma_topic,
-        session,
+        output,
     ) {
         error!("Failed to publish CameraFrame: {:?}", e);
     }
@@ -422,7 +425,7 @@ fn stream_h264(
                 return;
             }
         };
-        if let Err(e) = publisher.publish_from_frame(&frame, vw, vh, stamp, frame_id, session) {
+        if let Err(e) = publisher.publish_from_frame(&frame, vw, vh, stamp, frame_id, output) {
             warn!("hal image publish failed: {:?}", e);
         }
     }
@@ -437,7 +440,7 @@ fn stream_jpeg(
     frame_seq: &mut u64,
     frame_cdr: &mut Vec<u8>,
     args: &Args,
-    session: &Session,
+    output: &Output,
     hal_publisher: Option<&mut HalImagePublisher>,
 ) {
     let image = match CompressedImage::<&[u8]>::from_cdr(&message.data) {
@@ -482,7 +485,7 @@ fn stream_jpeg(
         frame_seq,
         frame_cdr,
         &args.dma_topic,
-        session,
+        output,
     ) {
         error!("Failed to publish CameraFrame: {:?}", e);
     }
@@ -490,7 +493,7 @@ fn stream_jpeg(
     if let Some(publisher) = hal_publisher {
         let vw = tensor.width().unwrap_or(0) as u32;
         let vh = tensor.height().unwrap_or(0) as u32;
-        if let Err(e) = publisher.publish_from_tensor(tensor, vw, vh, stamp, frame_id, session) {
+        if let Err(e) = publisher.publish_from_tensor(tensor, vw, vh, stamp, frame_id, output) {
             warn!("hal image publish failed: {:?}", e);
         }
     }
@@ -506,7 +509,7 @@ fn publish_frame_camera(
     seq: &mut u64,
     cdr: &mut Vec<u8>,
     topic: &str,
-    session: &Session,
+    output: &Output,
 ) -> Result<(), Box<dyn Error>> {
     let fd = frame.handle()?;
     let width = frame.width()? as u32;
@@ -522,7 +525,7 @@ fn publish_frame_camera(
     let length = dma_buffer_length(format, stride, height)?;
 
     publish_camera_frame(
-        stamp, frame_id, pid, fd, width, height, stride, format, length, seq, cdr, topic, session,
+        stamp, frame_id, pid, fd, width, height, stride, format, length, seq, cdr, topic, output,
     )
 }
 
@@ -536,11 +539,11 @@ fn publish_tensor_camera(
     seq: &mut u64,
     cdr: &mut Vec<u8>,
     topic: &str,
-    session: &Session,
+    output: &Output,
 ) -> Result<(), Box<dyn Error>> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (tensor, stamp, frame_id, pid, seq, cdr, topic, session);
+        let _ = (tensor, stamp, frame_id, pid, seq, cdr, topic, output);
         Err("CameraFrame dma-buf publish requires Linux".into())
     }
     #[cfg(target_os = "linux")]
@@ -567,7 +570,7 @@ fn publish_tensor_camera(
             seq,
             cdr,
             topic,
-            session,
+            output,
         )
     }
 }
@@ -624,18 +627,14 @@ fn publish_camera_frame(
     seq: &mut u64,
     cdr: &mut Vec<u8>,
     topic: &str,
-    session: &Session,
+    output: &Output,
 ) -> Result<(), Box<dyn Error>> {
     *seq += 1;
     encode_camera_frame(
         stamp, frame_id, *seq, pid, width, height, format, fd, stride, length, cdr,
     )?;
     let enc = Encoding::APPLICATION_CDR.with_schema(SCHEMA_CAMERA_FRAME);
-    session
-        .put(topic, ZBytes::from(cdr.as_slice()))
-        .encoding(enc)
-        .wait()
-        .map_err(|e| format!("zenoh put on {topic} failed: {e:?}"))?;
+    output.put(topic, cdr.as_slice(), enc)?;
     debug!(
         "Sent CameraFrame on {topic} seq={seq} fd={fd} {width}x{height} \
          stride={stride} format={} length={length}",
@@ -777,5 +776,212 @@ mod tests {
         assert_eq!(plane.stride, 1920);
         assert_eq!(plane.size, 1920 * 1080 * 3 / 2);
         assert!(plane.data.is_empty());
+    }
+    use crate::testing::{
+        clock_step_metadata, stamp_of, stamped, Loopback, Recording, MS, SEC, T0,
+    };
+    use crate::topics::COMMAND_TOPICS;
+    use zenoh::sample::Sample;
+
+    fn args(options: &[&str]) -> Args {
+        Args::parse_from(["edgefirst-replay", "test.mcap"].iter().chain(options))
+    }
+
+    /// Replays `data` and returns what a session without a namespace received,
+    /// and how long the replay took.
+    fn received(data: &[u8], options: &[&str]) -> (Vec<Sample>, Duration) {
+        let sessions = Loopback::open();
+        let subscriber = sessions.observe();
+        let args = args(options);
+        let summary = Summary::read(data).ok().flatten();
+        let selection = select_topics(&args, get_topics(data, summary.as_ref()));
+        let run = AtomicBool::new(true);
+        let start = Instant::now();
+        replay(
+            &args,
+            data,
+            summary.as_ref(),
+            &selection,
+            &sessions.replay,
+            &run,
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+        let mut samples = Vec::new();
+        while let Ok(Some(sample)) = subscriber.recv_timeout(Duration::from_millis(500)) {
+            samples.push(sample);
+        }
+        (samples, elapsed)
+    }
+
+    fn keys(samples: &[Sample]) -> Vec<&str> {
+        samples.iter().map(|s| s.key_expr().as_str()).collect()
+    }
+
+    fn timestamp_nanos(sample: &Sample) -> u64 {
+        sample.timestamp().unwrap().get_time().as_nanos()
+    }
+
+    fn recording_with_commands() -> Vec<u8> {
+        let mut recording = Recording::new();
+        recording.json("/status", T0, "{}");
+        for topic in COMMAND_TOPICS {
+            recording.json(&format!("/{topic}"), T0, "{}");
+        }
+        recording.json("/planner/plan", T0, "{}");
+        recording.finish()
+    }
+
+    #[test]
+    fn command_topics_are_not_sent_by_default() {
+        let data = recording_with_commands();
+        for options in [&["--one-shot"][..], &["--one-shot", "--topics", "**"]] {
+            let (samples, _) = received(&data, options);
+            assert_eq!(keys(&samples), ["unit/status", "unit/planner/plan"]);
+        }
+    }
+
+    #[test]
+    fn a_named_command_topic_is_sent() {
+        let data = recording_with_commands();
+        let (samples, _) = received(&data, &["--one-shot", "--allow-command-topics", "cmd_vel"]);
+        assert_eq!(
+            keys(&samples),
+            ["unit/status", "unit/cmd_vel", "unit/planner/plan"]
+        );
+    }
+
+    #[test]
+    fn samples_carry_the_recorded_time_encoding_and_payload() {
+        let mut recording = Recording::new();
+        let id = recording.stamped_channel("/lidar/points");
+        let publish_time = T0 - 12_345_678;
+        recording.message(id, T0, publish_time, &stamped(T0 - 20 * MS));
+        recording.json("/status", T0, "{\"mode\":1}");
+        let (samples, _) = received(&recording.finish(), &["--one-shot"]);
+
+        assert_eq!(keys(&samples), ["unit/lidar/points", "unit/status"]);
+        assert_eq!(timestamp_nanos(&samples[0]), publish_time);
+        assert_eq!(timestamp_nanos(&samples[1]), T0);
+        assert_eq!(
+            samples[0].encoding().to_string(),
+            "application/cdr;test_msgs/msg/Stamped"
+        );
+        assert_eq!(samples[1].encoding().to_string(), "application/json");
+        assert_eq!(
+            samples[0].payload().to_bytes().as_ref(),
+            stamped(T0 - 20 * MS)
+        );
+        assert_eq!(samples[1].payload().to_bytes().as_ref(), b"{\"mode\":1}");
+    }
+
+    #[test]
+    fn a_message_logged_before_the_first_does_not_stall() {
+        let mut recording = Recording::new();
+        recording.json("/status", T0, "{}");
+        recording.json("/imu", T0 - 38_000, "{}");
+        recording.json("/status", T0 + 200 * MS, "{}");
+        let (samples, elapsed) = received(&recording.finish(), &["--one-shot"]);
+        assert_eq!(samples.len(), 3);
+        assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    #[test]
+    fn clock_steps_play_through_and_are_not_sent() {
+        for recorded in [true, false] {
+            let mut recording = Recording::new();
+            for i in 0..5 {
+                recording.json("/status", T0 + i * 50 * MS, "{}");
+            }
+            let after = T0 + 3600 * SEC;
+            if recorded {
+                recording.metadata(clock_step_metadata(T0 + 225 * MS, 3600 * SEC as i64));
+                recording.json("/clock_step", after + 225 * MS, "{}");
+            }
+            for i in 5..10 {
+                recording.json("/status", after + i * 50 * MS, "{}");
+            }
+            let (samples, elapsed) = received(&recording.finish(), &["--one-shot"]);
+            assert_eq!(keys(&samples), ["unit/status"; 10]);
+            assert!(elapsed >= Duration::from_millis(450), "{elapsed:?}");
+            assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_without_an_end_is_replayed() {
+        let mut recording = Recording::new();
+        recording.json("/status", T0, "{}");
+        let (samples, _) = received(&recording.truncated(), &["--one-shot"]);
+        assert_eq!(keys(&samples), ["unit/status"]);
+    }
+
+    #[test]
+    fn the_replay_speed_scales_the_gaps() {
+        let mut recording = Recording::new();
+        for i in 0..5 {
+            recording.json("/status", T0 + i * 200 * MS, "{}");
+        }
+        let (_, elapsed) = received(&recording.finish(), &["--one-shot", "--replay-speed", "4"]);
+        assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(790), "{elapsed:?}");
+    }
+
+    #[test]
+    fn restamped_loops_each_start_at_the_current_time() {
+        const LATENCY: u64 = 30 * MS;
+        let mut recording = Recording::new();
+        let id = recording.stamped_channel("/lidar/points");
+        for i in 0..4 {
+            let log_time = T0 + i * 100 * MS;
+            recording.message(id, log_time, log_time, &stamped(log_time - LATENCY));
+        }
+        let data = recording.finish();
+
+        let sessions = Loopback::open();
+        let subscriber = sessions.observe();
+        let args = args(&["--restamp"]);
+        let summary = Summary::read(&data).unwrap();
+        let selection = select_topics(&args, get_topics(&data, summary.as_ref()));
+        let run = AtomicBool::new(true);
+        let samples: Vec<(Sample, u64)> = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                replay(
+                    &args,
+                    &data,
+                    summary.as_ref(),
+                    &selection,
+                    &sessions.replay,
+                    &run,
+                )
+                .unwrap();
+            });
+            let samples = (0..8)
+                .map_while(|_| subscriber.recv_timeout(Duration::from_secs(5)).ok()?)
+                .map(|sample| (sample, unix_nanos(SystemTime::now())))
+                .collect();
+            run.store(false, Ordering::Relaxed);
+            samples
+        });
+        assert_eq!(samples.len(), 8);
+
+        let stamp = |i: usize| stamp_of(&samples[i].0.payload().to_bytes());
+        for loop_start in [0, 4] {
+            assert!(stamp(loop_start).abs_diff(samples[loop_start].1) < SEC);
+            for i in 0..4 {
+                let at = loop_start + i;
+                assert_eq!(stamp(at) - stamp(loop_start), i as u64 * 100 * MS);
+                assert_eq!(timestamp_nanos(&samples[at].0), stamp(at) + LATENCY);
+            }
+        }
+        assert!(stamp(4) - stamp(0) >= 300 * MS);
+    }
+
+    #[test]
+    fn restamp_offsets_do_not_overflow() {
+        assert_eq!(offset_between(5, 3), -2);
+        assert_eq!(offset_between(0, u64::MAX), i64::MAX);
+        assert_eq!(offset_between(u64::MAX, 0), i64::MIN);
     }
 }

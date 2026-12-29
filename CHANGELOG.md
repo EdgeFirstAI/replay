@@ -7,11 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `--allow-command-topics` (env `ALLOW_COMMAND_TOPICS`) publishes the named topics that command the robot and logs a warning.
+- `--restamp` (env `RESTAMP`) shifts message stamps and sample timestamps by one fixed amount per loop, so that the recording starts at the current time.
+- Samples carry the recorded `publish_time` as their Zenoh timestamp.
+- `clock_step` records are honoured, and other pauses longer than ten typical intervals of the topic are shortened to one interval.
+- `--system` covers the costmap, planner, controller and odometry services, and both the short and the `edgefirst-` unit names of every service.
+- Files without a summary or an end, for example after a power loss, can be replayed.
+
 ### Changed
 
+- **Breaking:** `cmd_vel`, `safety_stop`, `estop`, `controller/stop`, `follow/enable` and `planner/goal_pose` are not published unless `--allow-command-topics` names them.
+- **Breaking:** The Zenoh session is opened in the hostname namespace, and topics are published under their recorded name without the leading `/` instead of under `rt/`.
+- **Breaking:** `--dma-topic` defaults to `camera/frame`. `--topics`, `--ignore-topics`, `--dma-topic` and `--camera-image-topic` take names without the `rt/` prefix, with an optional leading `/`.
 - `CameraFrame` tensor `storage_kind` and `dtype` are taken from the HAL vocabulary (`TensorMemory::DmaBuf.code()`, `DType::U8.code()`) instead of literal numbers, and `format` is the HAL wire name from `PixelFormat::as_str()`. The values on the wire are unchanged (`2`, `0`, `"NV12"`/`"YUYV"`) (EDGEAI-2196).
 - Added a direct dependency on `edgefirst-tensor` 0.34.1 (`static` feature only) for the shared tensor vocabulary (EDGEAI-2196).
 - **Breaking:** Minimum supported Rust version is now 1.94, declared as `rust-version` in `Cargo.toml` (EDGEAI-2196).
+
+### Fixed
+
+- A message logged before the first one is sent at once instead of stalling the replay.
+- Messages are sent with the encoding recorded on their channel instead of always `application/cdr`.
+- The recorder's `/clock_step` topic is not published.
+- A recorded topic whose name is not a valid Zenoh key is skipped with a warning.
 
 ## [3.0.0] - 2026-09-15
 

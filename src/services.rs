@@ -3,93 +3,134 @@
 
 //! System service management for topic conflict resolution.
 
+use crate::topics::relative;
 use log::{debug, info, warn};
-use serde_json::Value;
-use std::collections::{HashMap, HashSet};
-use std::process::Command;
+use std::{
+    collections::{BTreeSet, HashMap},
+    process::Command,
+};
+
+/// Exit status of `systemctl stop` for a unit that is not loaded.
+const NOT_LOADED: i32 = 5;
+
+/// Prefix of the unit names on images that install the services under their
+/// package name.
+const UNIT_PREFIX: &str = "edgefirst-";
+
+/// Maps topics to the services that publish them.
 pub struct ServiceHandler {
-    service_map: HashMap<String, String>,
+    services: HashMap<String, Vec<String>>,
 }
-const NO_ASSOCIATED_SERVICE: &str = "NONE";
+
 impl ServiceHandler {
     pub fn new() -> Self {
-        let lookup: HashMap<String, Value> =
-            serde_json::from_str(include_str!("services.json")).unwrap();
-        let mut map = HashMap::new();
-        for (key, val) in lookup.iter() {
-            if let Some(v) = val.as_str() {
-                map.insert(key.to_owned(), v.to_owned());
-            }
-        }
-        ServiceHandler { service_map: map }
+        let services =
+            serde_json::from_str(include_str!("services.json")).expect("services.json is valid");
+        Self { services }
     }
 
+    /// Stops the services that publish any of `topics`, under both of their
+    /// unit names. Units that are not installed are skipped.
     pub fn stop_services<'a, I>(&self, topics: I)
     where
         I: IntoIterator<Item = &'a String>,
     {
-        let mut services = HashSet::new();
-        for t in topics {
-            let service_name = self.topic_to_service(t);
-            debug!("topic {} refers to service {}", t, service_name);
-            if service_name == NO_ASSOCIATED_SERVICE {
-                continue;
-            }
-            services.insert(service_name);
-        }
-        for service_name in services {
-            Self::stop_service(service_name);
+        for unit in self.units(topics) {
+            Self::stop_unit(&unit);
         }
     }
 
-    fn topic_to_service(&self, topic: &str) -> String {
-        let topic = if let Some(t) = topic.strip_prefix("rt/") {
-            t
-        } else if let Some(t) = topic.strip_prefix("/") {
-            t
-        } else {
-            topic
-        };
-
-        let topic = topic.split("/").next().unwrap();
-        if self.service_map.contains_key(topic) {
-            self.service_map[topic].to_owned()
-        } else {
-            NO_ASSOCIATED_SERVICE.to_owned()
-        }
+    fn units<'a, I>(&self, topics: I) -> BTreeSet<String>
+    where
+        I: IntoIterator<Item = &'a String>,
+    {
+        topics
+            .into_iter()
+            .flat_map(|topic| self.topic_services(topic))
+            .flat_map(|service| [service.clone(), format!("{UNIT_PREFIX}{service}")])
+            .collect()
     }
 
-    fn stop_service(service_name: String) {
-        debug!("Stopping service {}", service_name);
-        let out = Command::new("systemctl")
-            .arg("stop")
-            .arg(&service_name)
-            .output();
-        match out {
-            Err(e) => warn!("Error when stopping service {}: {:?}", service_name, e),
-            Ok(v) if !v.stderr.is_empty() => {
-                warn!("Output when stopping service {}: {:?}", service_name, v)
+    /// Services listed for the topic itself, or else for its first segment.
+    fn topic_services(&self, topic: &str) -> &[String] {
+        let topic = relative(topic);
+        let first = topic.split('/').next().unwrap_or_default();
+        self.services
+            .get(topic)
+            .or_else(|| self.services.get(first))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn stop_unit(unit: &str) {
+        debug!("Stopping {unit}");
+        match Command::new("systemctl").args(["stop", unit]).output() {
+            Err(e) => warn!("Could not stop {unit}: {e}"),
+            Ok(out) if out.status.success() => info!("Stopped {unit}"),
+            Ok(out) if out.status.code() == Some(NOT_LOADED) => {
+                debug!("{unit} is not installed")
             }
-            Ok(v) => {
-                debug!("Output when stopping service {}: {:?}", service_name, v);
-                info!("Stopped service {}", service_name);
-            }
+            Ok(out) => warn!("Could not stop {unit}: {out:?}"),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ServiceHandler;
+    use super::*;
+
+    fn units(topics: &[&str]) -> Vec<String> {
+        let topics: Vec<String> = topics.iter().map(|t| t.to_string()).collect();
+        ServiceHandler::new().units(&topics).into_iter().collect()
+    }
 
     #[test]
-    fn test_service_to_topic() {
-        let s = ServiceHandler::new();
-        let service = s.topic_to_service("/camera/h264");
+    fn both_unit_names_are_stopped() {
+        assert_eq!(units(&["/camera/h264"]), ["camera", "edgefirst-camera"]);
+        assert_eq!(units(&["gps"]), ["edgefirst-navsat", "navsat"]);
+    }
+
+    #[test]
+    fn navigation_topics_stop_their_services() {
+        for (topic, service) in [
+            ("/costmap/obstacles/dynamic", "costmap"),
+            ("/planner/plan", "planner"),
+            ("/controller/status", "controller"),
+            ("/cmd_vel", "controller"),
+            ("/safety_stop", "controller"),
+            ("/odometry", "odometry"),
+        ] {
+            let expected = BTreeSet::from([service.to_string(), format!("edgefirst-{service}")]);
+            assert_eq!(BTreeSet::from_iter(units(&[topic])), expected, "{topic}");
+        }
+    }
+
+    #[test]
+    fn a_topic_with_two_publishers_stops_both() {
         assert_eq!(
-            service, "camera",
-            "Topic was /camera/h264 and got service {}",
-            service
-        )
+            units(&["/tf"]),
+            [
+                "costmap",
+                "edgefirst-costmap",
+                "edgefirst-odometry",
+                "odometry"
+            ]
+        );
+    }
+
+    #[test]
+    fn topics_a_service_only_reads_do_not_stop_it() {
+        assert!(units(&[
+            "/planner/goal_pose",
+            "/controller/stop",
+            "/controller/mode",
+            "/tf_static",
+            "/unknown"
+        ])
+        .is_empty());
+    }
+
+    #[test]
+    fn a_service_is_stopped_once() {
+        assert_eq!(units(&["/camera/h264", "/camera/info"]).len(), 2);
     }
 }

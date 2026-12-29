@@ -183,11 +183,16 @@ sharing for NXP i.MX platforms.
 ```
 src/
 ├── main.rs            # Entry point, replay loop, CameraFrame publishing
+├── topics.rs          # Topic names, filters, topics that command the robot
+├── timeline.rs        # Playback times, clock steps, long gaps
+├── restamp.rs         # Shifts the times inside CDR messages
+├── output.rs          # Zenoh put with recorded encoding and time
 ├── image_publish.rs   # Optional HAL RGBA sensor_msgs/Image side channel
 ├── video_decode.rs    # V4L2 H.264 + HAL JPEG decode
 ├── args.rs            # CLI argument parsing, Zenoh configuration
 ├── services.rs        # System service management for topic conflicts
-└── services.json      # Topic-to-service mapping
+├── services.json      # Topic-to-service mapping
+└── testing.rs         # Synthetic recordings and loopback sessions for tests
 ```
 
 ### CameraFrame Publishing
@@ -198,7 +203,7 @@ Synthesize `edgefirst_msgs/msg/CameraFrame` to match camera 4.x:
 - `shape = [height, width]`, `strides = [row_stride_bytes, pixel_stride]`
 - Single-plane contiguous dma-buf (`handle` is the fd, not an index)
 - Skip recorded `DmaBuffer` and `CameraFrame` — fds are process-local
-- Default topic is `rt/camera/frame` (`--dma-topic`)
+- Default topic is `camera/frame` (`--dma-topic`)
 
 ### Common Pitfalls
 

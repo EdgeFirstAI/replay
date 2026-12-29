@@ -40,10 +40,35 @@ hardware-accelerated decoding and DMA buffer sharing.
 Entry point and core replay logic:
 
 - MCAP file memory-mapping and parsing
-- Message filtering by topic patterns
-- Zenoh session management and message publishing
-- Timing control for replay speed
+- The replay loop: waiting for each message, shifting its times and publishing it
+- `CameraFrame` synthesis from decoded video
 - Tracy profiler integration
+
+### topics.rs
+
+Topic names and selection:
+
+- The published key of a recorded topic: its name without the leading `/`
+- Include and ignore filters
+- The topics that command the robot, which are published only when released by name
+- Exclusion of the recorder's `/clock_step` topic
+
+### timeline.rs
+
+The playback time of each message, computed once before the first loop:
+
+- Log times come from the message indexes, or from the messages when the indexes are missing or incomplete
+- `clock_step` Metadata records are read through the summary, or by a scan of the file, and each step is subtracted from the messages logged after it
+- The typical interval of a topic is the median gap between its messages
+- On the timeline sorted by log time, a gap longer than ten typical intervals of the topic that ends it is shortened to one interval
+
+### restamp.rs
+
+Shifts the `builtin_interfaces/Time` fields of CDR messages for `--restamp`. The fields are located by walking each message with the `ros2msg` definition recorded in the file.
+
+### output.rs
+
+Publishes samples with the recorded encoding and publish time.
 
 ### video_decode.rs
 
@@ -67,45 +92,41 @@ CLI argument parsing with Zenoh configuration:
 - Clap-based argument definition
 - Environment variable support
 - Topic pattern parsing
-- Zenoh configuration generation
+- Zenoh configuration generation, with the hostname as the session namespace
 
 ### services.rs
 
 System service control for topic conflict resolution:
 
-- Topic to service mapping (camera, radar, IMU, GPS, Lidar)
-- Async service stopping via systemctl
-- Conflict detection and resolution
+- Topic to service mapping (sensor, perception and navigation services)
+- Service stopping via systemctl, under the short and the `edgefirst-` unit names
 
 #### services.json Configuration
 
-The embedded `services.json` file maps MCAP topic prefixes to systemd service names.
-When replay runs with `--system` flag, it stops services that would conflict with
-replayed topics.
+The embedded `services.json` file maps topics to the services that publish them. A topic is looked up by its full name first and by its first segment otherwise. When replay runs with the `--system` flag, it stops the services that publish the replayed topics.
 
 ```json
 {
-    "camera": "camera",      // /camera/* topics -> camera.service
-    "radar": "radarpub",     // /radar/* topics -> radarpub.service
-    "imu": "imu",            // /imu/* topics -> imu.service
-    "gps": "navsat",         // /gps/* topics -> navsat.service
-    "lidar": "lidarpub",     // /lidar/* topics -> lidarpub.service
-    "tf_static": "NONE"      // Static transforms - no service to stop
+    "camera": ["camera"],            // camera/** -> camera, edgefirst-camera
+    "planner": ["planner"],          // planner/** -> planner, edgefirst-planner
+    "planner/goal_pose": [],         // read by the planner, published by others
+    "tf": ["costmap", "odometry"],   // published by both services
+    "tf_static": []                  // static transforms, no service to stop
 }
 ```
 
-Topics not matching any prefix are ignored (no service stopped).
+Topics without an entry stop no service. Units that are not installed are skipped.
 
 ## Data Flow
 
 1. **MCAP Parsing**: File is memory-mapped and parsed using the mcap crate
-2. **Topic Filtering**: Messages filtered by include/exclude patterns
+2. **Topic Filtering**: Topics filtered by include/exclude patterns, with the topics that command the robot held back
 3. **Video Detection**: H.264 and JPEG streams identified by topic/encoding
 4. **Hardware Decoding**: H.264 via videostream V4L2; JPEG via edgefirst-codec
 5. **CameraFrame Publishing**: Decoder-native NV12 dma-buf as schemas 4.0
-   `CameraFrame` on `--dma-topic` (default `rt/camera/frame`)
+   `CameraFrame` on `--dma-topic` (default `camera/frame`)
 6. **Optional RGBA**: `--camera-image-topic` converts NV12 → `sensor_msgs/Image`
-7. **Passthrough**: Non-video messages published unchanged. Recorded
+7. **Passthrough**: Recorded messages published with their recorded encoding and publish time, unchanged unless `--restamp` is given. Recorded
    `DmaBuffer` / `CameraFrame` messages are skipped (fds are process-local).
 
 ## Performance Considerations

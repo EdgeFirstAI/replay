@@ -10,13 +10,15 @@ data through Zenoh messaging for development, testing, and demonstration.
 
 ## Features
 
-- MCAP file playback with timing preservation
+- MCAP file playback with timing preservation, including across steps of the recorder's clock
+- Recorded publish times and encodings kept on every sample, or shifted to the current time with `--restamp`
+- Topics that command the robot are held back unless they are named
 - H.264 and JPEG video decoding via hardware VPU
 - DMA buffer sharing for zero-copy video pipelines
 - Zenoh pub/sub integration for message distribution
 - Topic filtering (include/exclude patterns)
 - Configurable replay speed
-- System service control (can stop camera, radar, IMU, GPS, Lidar services)
+- System service control (can stop the sensor, perception and navigation services that publish the replayed topics)
 - Tracy profiler integration for performance analysis
 
 ## Requirements
@@ -66,7 +68,13 @@ edgefirst-replay recording.mcap --replay-speed 2.0
 edgefirst-replay recording.mcap --list
 
 # Replay only camera topics
-edgefirst-replay recording.mcap --topics "/camera/**"
+edgefirst-replay recording.mcap --topics "camera/**"
+
+# Replay everything except what fusion publishes, to test a running fusion service
+edgefirst-replay recording.mcap --ignore-topics "fusion/**"
+
+# Replay with message stamps that start at the current time
+edgefirst-replay recording.mcap --restamp
 
 # Replay once without looping
 edgefirst-replay recording.mcap --one-shot
@@ -82,10 +90,14 @@ edgefirst-replay recording.mcap --system
 | `-r, --replay-speed` | Playback speed multiplier | `1.0` |
 | `-l, --list` | List topics in MCAP file | - |
 | `-o, --one-shot` | Play once without looping | - |
-| `-s, --system` | Stop conflicting system services | - |
+| `-s, --system` | Stop the services that publish the replayed topics | - |
 | `-t, --topics` | Topics to publish (space-separated) | All topics |
-| `-i, --ignore-topics` | Topics to ignore | - |
-| `--dma-topic` | Synthesized CameraFrame topic | `rt/camera/frame` |
+| `-i, --ignore-topics` | Topics to ignore (space-separated) | - |
+| `--allow-command-topics` | Topics that command the robot to publish as well (space-separated) | - |
+| `--restamp` | Shift message stamps and sample timestamps to start at the current time | - |
+| `--dma-topic` | Synthesized CameraFrame topic | `camera/frame` |
+| `--camera-image-topic` | Decoded RGBA image topic, for example `camera/image` | Disabled |
+| `--camera-image-buffers` | Buffers allocated for the RGBA images | `4` |
 | `--rust-log` | Application log level | `info` |
 | `--tracy` | Enable Tracy profiler broadcast | - |
 | `--mode` | Zenoh connection mode | `peer` |
@@ -95,14 +107,57 @@ edgefirst-replay recording.mcap --system
 
 ### Environment Variables
 
-All options can be set via environment variables:
+These options can also be set through environment variables. [replay.default](replay.default) describes the settings of the systemd service:
 
 - `MCAP` - Path to MCAP file
 - `REPLAY_SPEED` - Playback speed
 - `TOPICS` - Topics to publish (space-separated)
-- `IGNORE_TOPICS` - Topics to ignore
+- `IGNORE_TOPICS` - Topics to ignore (space-separated)
+- `ALLOW_COMMAND_TOPICS` - Topics that command the robot to publish as well (space-separated)
+- `RESTAMP` - Shift stamps to the current time (`true` or `false`)
+- `CAMERA_IMAGE_TOPIC` - Decoded RGBA image topic
 - `RUST_LOG` - Log level
 - `TRACY` - Enable Tracy profiler
+
+### Topic names
+
+Replay joins Zenoh in a namespace named after the host, like the other EdgeFirst services, and publishes each recorded topic without its leading `/`: `/camera/h264` is published as `camera/h264`, which is `<hostname>/camera/h264` on the wire. `--topics`, `--ignore-topics`, `--dma-topic` and `--camera-image-topic` take the same names, with or without the leading `/`. Filters are Zenoh key expressions, so `camera/**` matches every camera topic.
+
+### Topics that command the robot
+
+> [!WARNING]
+> A recording of a drive can contain the commands that drove the robot. Publishing them on a unit that is connected to a robot can move it or release a stop.
+
+These topics are never published by default, even when `--topics` matches them:
+
+| Topic | Effect |
+|-------|--------|
+| `cmd_vel` | Velocity command for the robot |
+| `safety_stop` | Holds or releases the safety stop |
+| `estop` | Emergency stop |
+| `controller/stop` | Holds or releases the operator's stop |
+| `follow/enable` | Starts or stops following a person |
+| `planner/goal_pose` | Goal the robot drives to |
+
+`--allow-command-topics` publishes the ones it names, and logs a warning. It takes exact names only:
+
+```bash
+edgefirst-replay recording.mcap --allow-command-topics "planner/goal_pose"
+```
+
+Holding these topics back does not stop a running controller from acting on the other replayed topics. Replay a drive only on a unit that is off the robot or with the robot bridge stopped.
+
+### Timing
+
+Messages are sent with the gaps they were recorded with, divided by `--replay-speed`. A message logged before the first one is sent at once. Steps of the recorder's clock that are described by `clock_step` records are taken out. Any other pause longer than ten typical intervals of the topic that ends it is shortened to one interval, where the typical interval is the median gap between the messages of that topic. The `/clock_step` topic is not published.
+
+Each sample carries the recorded publish time as its Zenoh timestamp, so recording a replay keeps the original acquisition times.
+
+With `--restamp`, every time in the CDR messages and every sample timestamp is shifted by one amount, which makes the first published message current and keeps the gaps between stamps. Times that are zero stay zero, and JSON messages are unchanged. Each loop uses a new amount. With a `--replay-speed` other than 1, stamps drift from the current time as the loop goes on, because their gaps are not scaled.
+
+### System services
+
+`--system` stops the services that publish the replayed topics before the replay starts: camera, radarpub, imu, navsat, lidarpub, fusion, model, costmap, planner, controller, odometry and local_time. Both unit names are covered, for example `camera` and `edgefirst-camera`. Topics that are ignored or held back do not stop a service. The services are not started again afterwards. The robot bridge is not stopped.
 
 ## Architecture
 

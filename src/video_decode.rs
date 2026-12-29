@@ -5,8 +5,8 @@
 //!
 //! H.264 frames are surfaced directly as `videostream::Frame` — the caller
 //! publishes the decoder-native NV12 buffer as `CameraFrame` on
-//! `rt/camera/frame` and optionally
-//! converts to RGBA via the hal `ImageProcessor` for `rt/camera/image`.
+//! `camera/frame` and optionally
+//! converts to RGBA via the hal `ImageProcessor` for `camera/image`.
 //!
 //! JPEG frames are decoded by `edgefirst_codec::ImageDecoder` directly into
 //! a pre-allocated NV12 dma-buf tensor ring — no host-side intermediate,
