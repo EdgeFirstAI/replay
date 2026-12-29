@@ -3,7 +3,10 @@
 
 //! Exit status of the program when nothing can be replayed.
 
-use mcap::{records::MessageHeader, Writer};
+use mcap::{
+    records::{MessageHeader, Metadata},
+    Writer,
+};
 use std::{
     collections::BTreeMap,
     fs,
@@ -11,13 +14,30 @@ use std::{
     process::{Command, Output},
 };
 
-/// Replays a recording with one message on `topic`, where no `systemctl` can
-/// be found.
 fn replay(name: &str, topic: &str, options: &[&str]) -> (Output, String) {
+    replay_from(name, None, topic, options)
+}
+
+/// Replays a recording with one message on `topic` and a record of its host
+/// with the given topic prefix, where no `systemctl` can be found.
+fn replay_from(
+    name: &str,
+    topic_prefix: Option<&str>,
+    topic: &str,
+    options: &[&str],
+) -> (Output, String) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     fs::create_dir_all(&dir).unwrap();
-    let recording = dir.join(format!("{name}.mcap"));
+    let recording = dir.join("recording.mcap");
     let mut writer = Writer::new(fs::File::create(&recording).unwrap()).unwrap();
+    if let Some(prefix) = topic_prefix {
+        let values = [("hostname", "unit-7"), ("topic_prefix", prefix)];
+        let metadata = Metadata {
+            name: "recording_host".into(),
+            metadata: values.map(|(k, v)| (k.into(), v.into())).into(),
+        };
+        writer.write_metadata(&metadata).unwrap();
+    }
     let channel_id = writer
         .add_channel(0, topic, "json", &BTreeMap::new())
         .unwrap();
@@ -73,21 +93,25 @@ fn replay_fails_when_the_file_cannot_be_opened() {
 }
 
 #[test]
-fn commands_in_a_file_named_after_its_hostname_are_held_back() {
-    let name = "unit-7_2026_05_04_10_20_30";
-    let (output, log) = replay(name, "/unit-7/cmd_vel", &["--one-shot"]);
+fn commands_behind_a_recorded_hostname_are_held_back() {
+    let options = ["--one-shot"];
+    let (output, log) = replay_from("prefix", Some("/unit-7"), "/unit-7/cmd_vel", &options);
     assert_eq!(output.status.code(), Some(1), "{log}");
-    assert!(
-        log.contains("Removing the recorded hostname unit-7"),
-        "{log}"
-    );
     assert!(log.contains("nothing was selected to publish"), "{log}");
 }
 
 #[test]
+fn replay_fails_when_the_record_of_the_host_is_malformed() {
+    let options = ["--one-shot"];
+    let (output, log) = replay_from("malformed", Some("unit-7"), "/unit-7/imu", &options);
+    assert_eq!(output.status.code(), Some(1), "{log}");
+    assert!(log.contains("topic_prefix"), "{log}");
+    assert!(!log.contains("Replaying MCAP file"), "{log}");
+}
+
+#[test]
 fn topics_are_listed_without_the_recorded_hostname() {
-    let name = "unit-8_2026_05_04_10_20_30";
-    let (output, log) = replay(name, "/unit-8/camera/info", &["--list"]);
+    let (output, log) = replay_from("list", Some("/unit-7"), "/unit-7/camera/info", &["--list"]);
     assert!(output.status.success(), "{log}");
     assert!(log.lines().any(|line| line == "/camera/info"), "{log}");
 }

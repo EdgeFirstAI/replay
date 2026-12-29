@@ -114,8 +114,9 @@ pub struct Args {
     #[arg(long, env = "ALLOW_COMMAND_TOPICS", value_delimiter = ' ', value_parser = parse_command_topic)]
     pub allow_command_topics: Vec<Option<String>>,
 
-    /// Hostname that the recorded topic names start with, which is removed
-    /// from them. By default it is removed when the file is named after it
+    /// Hostname to remove from the start of the recorded topic names, for
+    /// recordings that do not say which host made them. It replaces what the
+    /// recording says
     #[arg(long, env = "RECORDED_HOSTNAME", value_parser = parse_hostname)]
     pub recorded_hostname: Option<String>,
 

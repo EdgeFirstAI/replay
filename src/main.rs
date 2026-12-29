@@ -5,6 +5,7 @@
 
 mod args;
 mod image_publish;
+mod metadata;
 mod output;
 mod recorded_host;
 mod restamp;
@@ -31,7 +32,7 @@ use log::{debug, error, info, warn};
 use mcap::{read::Options, Message, MessageStream, Summary};
 use memmap2::Mmap;
 use output::Output;
-use recorded_host::RecordedHost;
+use recorded_host::RecordingHost;
 use restamp::Restamper;
 use schedule::Schedule;
 use services::ServiceHandler;
@@ -51,7 +52,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use timeline::Timeline;
-use topics::{without_host, Selection};
+use topics::{without_host, Selection, COMMAND_TOPICS};
 use tracing::{info_span, instrument};
 use tracing_subscriber::{layer::SubscriberExt as _, Layer as _, Registry};
 use tracy_client::{frame_mark, secondary_frame_mark};
@@ -105,46 +106,70 @@ fn messages(data: &[u8]) -> mcap::McapResult<impl Iterator<Item = Message<'stati
     }))
 }
 
-/// Returns the hostname to remove from the recorded `topics` and logs it.
+/// Returns the hostname to remove from the recorded `topics` and logs what is
+/// done with them.
+///
+/// # Errors
+///
+/// When the option does not name it and the recording's own record of its host
+/// cannot be used.
 fn hostname_to_remove(
     args: &Args,
     data: &[u8],
     summary: Option<&Summary>,
     topics: &HashSet<String>,
     services: &ServiceHandler,
-) -> Option<String> {
-    let host = match &args.recorded_hostname {
-        Some(host) => {
-            if !topics.iter().any(|t| without_host(t, Some(host)).1) {
-                warn!("No recorded topic starts with the hostname {host}");
-                return None;
-            }
-            RecordedHost::Found(host.clone())
+) -> Result<Option<String>, String> {
+    let recorded = RecordingHost::read(data, summary);
+    let host = if let Some(host) = &args.recorded_hostname {
+        match recorded {
+            Ok(None) => {}
+            Ok(Some(recorded)) => info!(
+                "Using --recorded-hostname {host} instead of the recording's own record, \
+                 which names {}",
+                recorded.hostname
+            ),
+            Err(e) => warn!("Using --recorded-hostname {host}, because {e}"),
         }
-        None => recorded_host::find(
-            &args.mcap,
-            topics,
-            |segment| services.is_known(segment),
-            || recorded_host::is_bare(data, summary),
-        ),
-    };
-    match host {
-        RecordedHost::Found(host) => {
-            info!("Removing the recorded hostname {host} from the topic names");
-            Some(host)
-        }
-        RecordedHost::Possible(name) => {
+        host.clone()
+    } else if let Some(recorded) = recorded? {
+        let hostname = recorded.hostname;
+        let Some(prefix) = recorded.prefix else {
+            info!("Recorded on {hostname}, topics are stored without the hostname");
+            return Ok(None);
+        };
+        prefix
+    } else {
+        if let Some(name) = recorded_host::shared_segment(topics, |s| services.is_known(s)) {
+            let commands = topics
+                .iter()
+                .filter(|t| COMMAND_TOPICS.contains(&without_host(t, Some(name)).0))
+                .count();
             warn!(
-                "Recorded topics start with {name}, which is kept. \
-                 If it is a hostname, remove it with --recorded-hostname {name}"
+                "The recording does not say which host made it, and all topics start with \
+                 {name}, which is kept. If {name} is a hostname, remove it with \
+                 --recorded-hostname {name}: {commands} of the {} topics would then be held \
+                 back, because they command the robot",
+                topics.len()
             );
-            None
         }
-        RecordedHost::None => {
-            info!("The recorded topic names have no hostname to remove");
-            None
-        }
+        return Ok(None);
+    };
+    let removed = topics
+        .iter()
+        .filter(|t| without_host(t, Some(&host)).1)
+        .count();
+    let kept = topics.len() - removed;
+    let message = format!(
+        "Removed the recorded hostname {host} from {removed} topics, \
+         {kept} do not start with it"
+    );
+    if removed == 0 {
+        warn!("{message}");
+    } else {
+        info!("{message}");
     }
+    Ok(Some(host))
 }
 
 /// Selects the topics to publish. `host` is removed from the recorded names.
@@ -231,7 +256,14 @@ fn main() {
     let topics = get_topics(&mapped, summary.as_ref());
 
     let service_handler = ServiceHandler::new();
-    let host = hostname_to_remove(&args, &mapped, summary.as_ref(), &topics, &service_handler);
+    let host = match hostname_to_remove(&args, &mapped, summary.as_ref(), &topics, &service_handler)
+    {
+        Ok(host) => host,
+        Err(e) => {
+            error!("Could not replay {:?}: {e}", args.mcap);
+            process::exit(1);
+        }
+    };
     let host = host.as_deref();
 
     if args.list {
@@ -856,57 +888,156 @@ mod tests {
         assert!(plane.data.is_empty());
     }
     use crate::testing::{
-        clock_step_metadata, stamp_of, stamped, warnings, Loopback, Recording, MS, SEC, T0,
+        clock_step_metadata, logged, recording_host, stamp_of, stamped, warnings, Loopback,
+        Recording, MS, SEC, T0,
     };
-    use crate::topics::COMMAND_TOPICS;
+    use mcap::records::Metadata;
     use zenoh::sample::Sample;
 
     fn args(options: &[&str]) -> Args {
         Args::parse_from(["edgefirst-replay", "test.mcap"].iter().chain(options))
     }
 
-    /// A recording of all command topics and two others, behind a hostname.
-    fn recording_with_hostname() -> Vec<u8> {
+    /// A recording with all command topics and two others behind a hostname,
+    /// and one topic that only looks like it.
+    fn recording_with_hostname(record: Option<Metadata>) -> Vec<u8> {
         let mut recording = Recording::new();
+        if let Some(record) = record {
+            recording.metadata(record);
+        }
         for topic in COMMAND_TOPICS.iter().chain(&["camera/info", "status"]) {
             recording.json(&format!("/unit-7/{topic}"), T0, "{}");
         }
+        recording.json("/Unit-7/imu", T0, "{}");
+        recording.json("/unit-7", T0, "{}");
         recording.finish()
     }
 
+    const WITHOUT_HOSTNAME: [&str; 4] = [
+        "unit/camera/info",
+        "unit/status",
+        "unit/Unit-7/imu",
+        "unit/unit-7",
+    ];
+
     #[test]
-    fn a_recorded_hostname_is_replaced_by_that_of_this_system() {
-        let options = ["--one-shot", "--recorded-hostname", "unit-7"];
-        let (samples, _) = received(&recording_with_hostname(), &options);
-        assert_eq!(keys(&samples), ["unit/camera/info", "unit/status"]);
+    fn a_prefix_named_by_the_recording_is_removed() {
+        let data = recording_with_hostname(Some(recording_host("unit-7", "/unit-7")));
+        let (samples, _) = received(&data, &["--one-shot"]);
+        assert_eq!(keys(&samples), WITHOUT_HOSTNAME);
     }
 
     #[test]
-    fn a_hostname_is_removed_from_a_file_named_after_it() {
-        let data = recording_with_hostname();
-        let summary = Summary::read(&data).unwrap();
-        let topics = get_topics(&data, summary.as_ref());
+    fn the_option_removes_a_hostname_whatever_the_record_says() {
+        let options = ["--one-shot", "--recorded-hostname", "unit-7"];
+        for record in [
+            None,
+            Some(recording_host("unit-7", "")),
+            Some(recording_host("unit-8", "/unit-8")),
+            Some(recording_host("unit-7", "bad")),
+        ] {
+            let (samples, _) = received(&recording_with_hostname(record), &options);
+            assert_eq!(keys(&samples), WITHOUT_HOSTNAME);
+        }
+    }
+
+    type Logged = Vec<(log::Level, String)>;
+
+    /// The hostname to remove from a recording, and what is logged about it.
+    fn removal(
+        topics: &[&str],
+        record: Option<Metadata>,
+        options: &[&str],
+    ) -> (Result<Option<String>, String>, Logged) {
+        let mut recording = Recording::new();
+        if let Some(record) = record {
+            recording.metadata(record);
+        }
+        for topic in topics {
+            recording.json(topic, T0, "{}");
+        }
+        let data = recording.finish();
+        let topics = get_topics(&data, None);
         let services = ServiceHandler::new();
-        let host = |file: &str, options: &[&str]| {
-            let mut args = args(options);
-            args.mcap = file.into();
-            let mut host = None;
-            let logged = warnings(|| {
-                host = hostname_to_remove(&args, &data, summary.as_ref(), &topics, &services);
-            });
-            (host, logged)
+        let mut host = Ok(None);
+        let logged = logged(|| {
+            host = hostname_to_remove(&args(options), &data, None, &topics, &services);
+        });
+        (host, logged)
+    }
+
+    const BEHIND: [&str; 4] = [
+        "/unit-7/camera/info",
+        "/unit-7/cmd_vel",
+        "/unit-7/planner/goal",
+        "/unit-7/base/cmd_vel",
+    ];
+
+    #[test]
+    fn a_recording_that_does_not_name_its_host_is_only_reported() {
+        let (host, logged) = removal(&BEHIND, None, &[]);
+        assert_eq!(host, Ok(None));
+        let [(log::Level::Warn, message)] = &logged[..] else {
+            panic!("{logged:?}");
         };
-        let named = "unit-7_2026_05_04_10_20_30.mcap";
-        assert_eq!(host(named, &[]), (Some("unit-7".into()), vec![]));
+        assert!(message.contains("--recorded-hostname unit-7"));
+        assert!(message.contains("2 of the 4 topics would then be held back"));
+    }
 
-        let (removed, logged) = host("drive.mcap", &[]);
-        assert_eq!(removed, None);
-        assert_eq!(logged.len(), 1, "{logged:?}");
-        assert!(logged[0].contains("--recorded-hostname unit-7"));
+    #[test]
+    fn ordinary_topics_are_kept_without_a_warning() {
+        for topics in [
+            &["/camera/info", "/imu"][..],
+            &["/costmap/map", "/costmap/pose"],
+            &["/cmd_vel"],
+        ] {
+            assert_eq!(removal(topics, None, &[]), (Ok(None), vec![]));
+        }
+    }
 
-        let (removed, logged) = host(named, &["--recorded-hostname", "unit-8"]);
-        assert_eq!(removed, None);
-        assert_eq!(logged.len(), 1, "{logged:?}");
+    #[test]
+    fn a_recording_without_a_prefix_is_kept_and_its_host_logged() {
+        let record = Some(recording_host("unit-7", ""));
+        let (host, logged) = removal(&BEHIND, record, &[]);
+        assert_eq!(host, Ok(None));
+        let [(log::Level::Info, message)] = &logged[..] else {
+            panic!("{logged:?}");
+        };
+        assert!(message.contains("Recorded on unit-7"));
+    }
+
+    #[test]
+    fn the_topics_with_and_without_the_hostname_are_counted() {
+        let topics = [&BEHIND[..], &["/unit-7", "/imu"]].concat();
+        let record = Some(recording_host("unit-7", "/unit-7"));
+        let option = ["--recorded-hostname", "unit-7"];
+        for (record, options) in [(record, &[][..]), (None, &option)] {
+            let (host, logged) = removal(&topics, record, options);
+            assert_eq!(host, Ok(Some("unit-7".into())));
+            let [(log::Level::Info, message)] = &logged[..] else {
+                panic!("{logged:?}");
+            };
+            assert!(message.contains("from 4 topics, 2 do not start with it"));
+        }
+        let (_, logged) = removal(&BEHIND, None, &["--recorded-hostname", "Unit-7"]);
+        let [(log::Level::Warn, message)] = &logged[..] else {
+            panic!("{logged:?}");
+        };
+        assert!(message.contains("from 0 topics, 4 do not start with it"));
+    }
+
+    #[test]
+    fn the_log_says_that_the_option_replaces_the_record() {
+        let record = Some(recording_host("unit-8", ""));
+        let (host, logged) = removal(&BEHIND, record, &["--recorded-hostname", "unit-7"]);
+        assert_eq!(host, Ok(Some("unit-7".into())));
+        assert!(logged[0].1.contains("instead of") && logged[0].1.contains("unit-8"));
+    }
+
+    #[test]
+    fn an_unusable_record_is_an_error() {
+        let (host, _) = removal(&BEHIND, Some(recording_host("unit-7", "unit-7")), &[]);
+        assert!(host.unwrap_err().contains("topic_prefix"));
     }
 
     /// Replays `data` and returns what a session without a namespace received,
@@ -918,7 +1049,7 @@ mod tests {
         let summary = Summary::read(data).ok().flatten();
         let topics = get_topics(data, summary.as_ref());
         let services = ServiceHandler::new();
-        let host = hostname_to_remove(&args, data, summary.as_ref(), &topics, &services);
+        let host = hostname_to_remove(&args, data, summary.as_ref(), &topics, &services).unwrap();
         let selection = select_topics(&args, topics, host.as_deref());
         let run = AtomicBool::new(true);
         let start = Instant::now();

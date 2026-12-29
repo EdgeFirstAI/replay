@@ -3,11 +3,14 @@
 
 //! Playback time of each recorded message.
 
-use crate::topics::{relative, CLOCK_STEP_TOPIC};
+use crate::{
+    metadata,
+    topics::{relative, CLOCK_STEP_TOPIC},
+};
 use log::warn;
 use mcap::{
-    read::{LinearReader, Options},
-    records::{ChunkIndex, Metadata, Record},
+    read::Options,
+    records::{ChunkIndex, Metadata},
     McapResult, MessageStream, Summary,
 };
 use std::{
@@ -546,44 +549,13 @@ fn streamed_entries<'a>(
     )
 }
 
-/// Clock steps in file order, from the summary's index when it lists every
-/// Metadata record and from a scan of the file otherwise.
+/// Clock steps in file order.
 fn clock_steps(data: &[u8], summary: Option<&Summary>) -> McapResult<Vec<ClockStep>> {
-    if let Some(steps) = summary.and_then(|s| indexed_clock_steps(data, s)) {
-        return Ok(steps);
-    }
-    Ok(
-        LinearReader::new_with_options(data, Options::IgnoreEndMagic.into())?
-            .map_while(Result::ok)
-            .filter_map(|record| match record {
-                Record::Metadata(metadata) => ClockStep::from_metadata(&metadata),
-                _ => None,
-            })
-            .collect(),
-    )
-}
-
-fn indexed_clock_steps(data: &[u8], summary: &Summary) -> Option<Vec<ClockStep>> {
-    let count = summary.stats.as_ref()?.metadata_count;
-    if count as usize != summary.metadata_indexes.len() {
-        return None;
-    }
-    let mut indexes: Vec<_> = summary
-        .metadata_indexes
+    let records = metadata::read(data, summary, CLOCK_STEP_METADATA)?;
+    Ok(records
         .iter()
-        .filter(|i| i.name == CLOCK_STEP_METADATA)
-        .collect();
-    indexes.sort_by_key(|i| i.offset);
-    indexes
-        .into_iter()
-        .map(|i| mcap::read::metadata(data, i).ok())
-        .collect::<Option<Vec<_>>>()
-        .map(|records| {
-            records
-                .iter()
-                .filter_map(ClockStep::from_metadata)
-                .collect()
-        })
+        .filter_map(ClockStep::from_metadata)
+        .collect())
 }
 
 #[cfg(test)]
@@ -923,7 +895,7 @@ mod tests {
         let summary = Summary::read(&data).unwrap().unwrap();
         assert!(indexes_are_complete(&data, &summary));
         assert_eq!(indexed_entries(&data, &summary, &|_| true).count(), 8);
-        assert_eq!(indexed_clock_steps(&data, &summary).unwrap().len(), 1);
+        assert_eq!(clock_steps(&data, Some(&summary)).unwrap().len(), 1);
         let t = Timeline::read(&data, Some(&summary), &|_| true).unwrap();
         assert_eq!(status_offsets(&t), STEPPED.map(|s| s * SEC));
     }

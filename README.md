@@ -94,7 +94,7 @@ edgefirst-replay recording.mcap --system
 | `-t, --topics` | Topics to publish (space-separated) | All topics |
 | `-i, --ignore-topics` | Topics to ignore (space-separated) | - |
 | `--allow-command-topics` | Topics that command the robot to publish as well (space-separated) | - |
-| `--recorded-hostname` | Hostname to remove from the start of the recorded topic names | Found from the file name |
+| `--recorded-hostname` | Hostname to remove from the start of the recorded topic names | From the recording |
 | `--restamp` | Shift message stamps and sample timestamps to start at the current time | - |
 | `--dma-topic` | Synthesized CameraFrame topic | `camera/frame` |
 | `--camera-image-topic` | Decoded RGBA image topic, for example `camera/image` | Disabled |
@@ -127,20 +127,26 @@ Replay joins Zenoh in a namespace named after the host, like the other EdgeFirst
 
 ### Recordings with a hostname in the topic names
 
-Recorder 1.8.0 stored topics with the hostname of the recording system, such as `/<host>/camera/h264`. Replay removes that hostname before anything else is done with the names, so the topic is published as `camera/h264` under the hostname of the system that runs replay. Filters, the topics that command the robot and `--system` all use the name without it, and `--list` prints it that way. The log says which hostname was removed, or that there was none.
+Some recordings store topics with the hostname of the system that made them, such as `/<host>/camera/h264`. Replay publishes them under the hostname of the system it runs on instead, when it knows which name to remove:
 
-The names alone do not tell a hostname from the first part of a topic, so it is removed only when all of these are true:
+| The recording has | What replay does |
+|---|---|
+| A `recording_host` metadata record without a topic prefix | Publishes the topics as stored |
+| A `recording_host` metadata record with a topic prefix | Removes that prefix, and logs from how many topics |
+| No such record, and all topics start with the same name, which no known topic starts with | Publishes the topics as stored, and logs a warning |
+| No such record, and ordinary topics | Publishes the topics as stored |
 
-- The file still has the name the recorder gave it, `<host>_<year>_<month>_<day>_<hour>_<minute>_<second>.mcap`. Anything may follow the time.
-- Every topic in the file starts with that hostname.
-- It is not the first part of a topic that replay knows, such as `camera`.
-- The file has no `clock_sync` record. Recorders that write one store topics without a hostname.
-
-When the topics may start with a hostname but these are not all true, for example because the file was renamed or holds topics of several systems, the names are kept and a warning is logged. Such topics reach no service. Name the hostname to remove it from every topic that starts with it:
+Replay does not guess a hostname. When the warning appears and the name in it is a hostname, remove it with `--recorded-hostname`:
 
 ```bash
 edgefirst-replay drive.mcap --recorded-hostname verdin-imx8mp-12345678
 ```
+
+- The name is compared exactly, including upper and lower case. Topics that do not start with it are published as stored.
+- The option is used instead of the record when the file has one.
+- The hostname is removed first. The topic filters, the topics that command the robot and `--system` all use the name without it, and `--list` prints it that way.
+- Until the hostname is removed, `/<host>/cmd_vel` is not held back. It is published as `<hostname>/<host>/cmd_vel`. The warning says how many topics would be held back.
+- A record that is malformed, or several that differ, stop replay with status 1 before anything is published, unless the option is given.
 
 ### Topics that command the robot
 
@@ -208,7 +214,7 @@ What `--restamp` shifts in a message:
 
 ### Exit status
 
-Replay exits with status 1 when the file cannot be opened or read, when `--system` cannot stop a service, and when no message was selected to publish, for example because the file has only topics that are ignored or held back.
+Replay exits with status 1 when the file cannot be opened or read, when its `recording_host` record cannot be used, when `--system` cannot stop a service, and when no message was selected to publish, for example because the file has only topics that are ignored or held back.
 
 ### System services
 

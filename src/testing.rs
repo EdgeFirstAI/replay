@@ -118,6 +118,21 @@ pub fn clock_step_metadata(before: u64, step: i64) -> Metadata {
     }
 }
 
+pub fn metadata(name: &str, values: &[(&str, &str)]) -> Metadata {
+    Metadata {
+        name: name.into(),
+        metadata: values
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    }
+}
+
+pub fn recording_host(hostname: &str, topic_prefix: &str) -> Metadata {
+    let values = [("hostname", hostname), ("topic_prefix", topic_prefix)];
+    metadata("recording_host", &values)
+}
+
 pub fn channel(topic: &str, schema: &str, definition: &str) -> Channel<'static> {
     channel_with_schema_id(1, topic, schema, definition)
 }
@@ -143,19 +158,19 @@ pub fn channel_with_schema_id(
 }
 
 thread_local! {
-    static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static LOGGED: RefCell<Vec<(log::Level, String)>> = const { RefCell::new(Vec::new()) };
 }
 
-struct WarningLog;
+struct CaptureLog;
 
-impl log::Log for WarningLog {
+impl log::Log for CaptureLog {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
-        metadata.level() == log::Level::Warn
+        metadata.level() <= log::Level::Info
     }
 
     fn log(&self, record: &log::Record) {
         if self.enabled(record.metadata()) {
-            WARNINGS.with_borrow_mut(|w| w.push(record.args().to_string()));
+            LOGGED.with_borrow_mut(|l| l.push((record.level(), record.args().to_string())));
         }
     }
 
@@ -164,14 +179,24 @@ impl log::Log for WarningLog {
 
 /// Runs `check` and returns the warnings logged on this thread meanwhile.
 pub fn warnings(check: impl FnOnce()) -> Vec<String> {
+    logged(check)
+        .into_iter()
+        .filter(|(level, _)| *level == log::Level::Warn)
+        .map(|(_, message)| message)
+        .collect()
+}
+
+/// Runs `check` and returns what is logged on this thread meanwhile, at the
+/// info level and above.
+pub fn logged(check: impl FnOnce()) -> Vec<(log::Level, String)> {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
-        log::set_logger(&WarningLog).unwrap();
-        log::set_max_level(log::LevelFilter::Warn);
+        log::set_logger(&CaptureLog).unwrap();
+        log::set_max_level(log::LevelFilter::Info);
     });
-    WARNINGS.take();
+    LOGGED.take();
     check();
-    WARNINGS.take()
+    LOGGED.take()
 }
 
 /// Two sessions connected over the loopback interface only.

@@ -1,116 +1,88 @@
 // Copyright 2026 Au-Zone Technologies Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Hostname in front of the topic names of a recording.
+//! Host that made a recording, and its name in front of the recorded topics.
 
-use crate::topics::without_host;
-use mcap::{
-    read::{LinearReader, Options},
-    records::Record,
-    Summary,
-};
-use std::{collections::HashSet, path::Path};
+use crate::{metadata, topics::relative};
+use mcap::{records::Metadata, Summary};
+use std::collections::HashSet;
 
-/// Name of the MCAP Metadata record found only in files whose topics were
-/// recorded without a hostname.
-const CLOCK_SYNC_METADATA: &str = "clock_sync";
+/// Name of the MCAP Metadata record that describes the recording host.
+const RECORDING_HOST_METADATA: &str = "recording_host";
 
-/// Lengths of the numbers in the time of a recording's file name.
-const TIME_DIGITS: [usize; 6] = [4, 2, 2, 2, 2, 2];
-
-/// What the topic names of a recording start with.
+/// The host that made a recording.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RecordedHost {
-    /// No hostname.
-    None,
-    /// This hostname.
-    Found(String),
-    /// This name, which may be a hostname.
-    Possible(String),
+pub struct RecordingHost {
+    pub hostname: String,
+    /// First segment that the host added to the recorded topics, if any.
+    pub prefix: Option<String>,
 }
 
-/// Looks for a hostname in front of `topics`, the topics of all channels of
-/// the recording at `path`.
-///
-/// The first segment that all topics share is a hostname when the file is
-/// named after it. It is only a possible one when the file is not, or when
-/// `is_known` tells that topics start with it. `is_bare` tells whether the
-/// recording is known to have no hostnames.
-pub fn find(
-    path: &Path,
-    topics: &HashSet<String>,
-    is_known: impl Fn(&str) -> bool,
-    is_bare: impl FnOnce() -> bool,
-) -> RecordedHost {
-    let file = file_host(path);
-    let shared = shared_segment(topics);
-    let host = match (shared, file) {
-        (Some(shared), Some(file)) if shared == file && !is_known(shared) => {
-            RecordedHost::Found(shared.to_owned())
+impl RecordingHost {
+    /// Reads the host of a recording, or `None` when the file does not name it.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be read, or its records are malformed or differ.
+    pub fn read(data: &[u8], summary: Option<&Summary>) -> Result<Option<Self>, String> {
+        let records = metadata::read(data, summary, RECORDING_HOST_METADATA)
+            .map_err(|e| format!("could not read the metadata: {e}"))?;
+        let mut host = None;
+        for record in &records {
+            let read = Self::from_metadata(record)?;
+            match &host {
+                None => host = Some(read),
+                Some(host) if *host == read => {}
+                Some(_) => {
+                    return Err(format!(
+                        "the {RECORDING_HOST_METADATA} records differ: {records:?}"
+                    ));
+                }
+            }
         }
-        (_, Some(file)) if topics.iter().any(|t| without_host(t, Some(file)).1) => {
-            RecordedHost::Possible(file.to_owned())
-        }
-        (Some(shared), _) if !is_known(shared) => RecordedHost::Possible(shared.to_owned()),
-        _ => RecordedHost::None,
-    };
-    if host != RecordedHost::None && is_bare() {
-        return RecordedHost::None;
+        Ok(host)
     }
-    host
-}
 
-/// Hostname in a file name such as `unit_2026_05_04_10_20_30.mcap`. Anything
-/// may follow the time.
-fn file_host(path: &Path) -> Option<&str> {
-    let name = path.file_name()?.to_str()?;
-    name.match_indices('_')
-        .map(|(at, _)| name.split_at(at))
-        .find(|(host, time)| !host.is_empty() && starts_with_time(time))
-        .map(|(host, _)| host)
-}
-
-fn starts_with_time(mut text: &str) -> bool {
-    for digits in TIME_DIGITS {
-        let Some(number) = text.strip_prefix('_') else {
-            return false;
+    fn from_metadata(record: &Metadata) -> Result<Self, String> {
+        let value = |key: &str| {
+            record
+                .metadata
+                .get(key)
+                .ok_or_else(|| format!("the {RECORDING_HOST_METADATA} record has no {key}"))
         };
-        let count = number.bytes().take_while(u8::is_ascii_digit).count();
-        if count != digits {
-            return false;
+        let hostname = value("hostname")?.clone();
+        let topic_prefix = value("topic_prefix")?;
+        let prefix = match topic_prefix.strip_prefix('/') {
+            None if topic_prefix.is_empty() => None,
+            Some(segment) if !segment.is_empty() && !segment.contains('/') => {
+                Some(segment.to_owned())
+            }
+            _ => {
+                return Err(format!(
+                    "the topic_prefix {topic_prefix:?} of the {RECORDING_HOST_METADATA} record \
+                     is neither empty nor \"/\" followed by one name"
+                ));
+            }
+        };
+        if prefix.as_ref().is_some_and(|prefix| *prefix != hostname) {
+            return Err(format!(
+                "the topic_prefix {topic_prefix:?} of the {RECORDING_HOST_METADATA} record \
+                 does not match its hostname {hostname:?}"
+            ));
         }
-        text = &number[count..];
+        Ok(Self { hostname, prefix })
     }
-    true
 }
 
-/// First segment of all topics, when it is the same and none ends with it.
-fn shared_segment(topics: &HashSet<String>) -> Option<&str> {
+/// First segment that all `topics` have in front of a name, unless `is_known`
+/// tells that known topics start with it.
+pub fn shared_segment(topics: &HashSet<String>, is_known: impl Fn(&str) -> bool) -> Option<&str> {
     let mut segments = topics.iter().map(|topic| {
-        let (first, _) = crate::topics::relative(topic).split_once('/')?;
+        let (first, _) = relative(topic).split_once('/')?;
         Some(first).filter(|first| !first.is_empty())
     });
     let first = segments.next()??;
-    segments.all(|s| s == Some(first)).then_some(first)
-}
-
-/// Whether the recording has a record that is only written when topics are
-/// recorded without a hostname.
-pub fn is_bare(data: &[u8], summary: Option<&Summary>) -> bool {
-    if let Some(summary) = summary {
-        let count = summary.stats.as_ref().map(|s| s.metadata_count as usize);
-        if count == Some(summary.metadata_indexes.len()) {
-            return summary
-                .metadata_indexes
-                .iter()
-                .any(|i| i.name == CLOCK_SYNC_METADATA);
-        }
-    }
-    LinearReader::new_with_options(data, Options::IgnoreEndMagic.into()).is_ok_and(|records| {
-        records
-            .map_while(Result::ok)
-            .any(|r| matches!(r, Record::Metadata(m) if m.name == CLOCK_SYNC_METADATA))
-    })
+    (segments.all(|s| s == Some(first)) && !is_known(first)).then_some(first)
 }
 
 #[cfg(test)]
@@ -118,133 +90,105 @@ mod tests {
     use super::*;
     use crate::{
         services::ServiceHandler,
-        testing::{Recording, T0},
+        testing::{recording_host, Recording, T0},
         topics::COMMAND_TOPICS,
     };
-    use mcap::records::Metadata;
 
-    const FILE: &str = "/data/unit-7_2026_05_04_10_20_30.mcap";
-
-    fn topics(names: &[&str]) -> HashSet<String> {
-        names.iter().map(|n| n.to_string()).collect()
+    fn read(records: &[Metadata]) -> Result<Option<RecordingHost>, String> {
+        let recording = || {
+            let mut recording = Recording::new();
+            for record in records {
+                recording.metadata(record.clone());
+            }
+            recording.json("/imu", T0, "{}");
+            recording
+        };
+        let data = recording().finish();
+        let summary = Summary::read(&data).unwrap();
+        let host = RecordingHost::read(&data, summary.as_ref());
+        assert_eq!(RecordingHost::read(&recording().truncated(), None), host);
+        host
     }
 
-    fn find_in(path: &str, names: &[&str]) -> RecordedHost {
+    fn host(prefix: Option<&str>) -> RecordingHost {
+        RecordingHost {
+            hostname: "unit-7".into(),
+            prefix: prefix.map(str::to_owned),
+        }
+    }
+
+    fn shared(names: &[&str]) -> Option<String> {
         let services = ServiceHandler::new();
-        let known = |segment: &str| services.is_known(segment);
-        find(Path::new(path), &topics(names), known, || false)
+        let topics = names.iter().map(|n| n.to_string()).collect();
+        shared_segment(&topics, |segment| services.is_known(segment)).map(str::to_owned)
     }
 
     #[test]
-    fn a_hostname_that_names_the_file_is_found() {
-        let names = ["/unit-7/camera/h264", "/unit-7/imu", "/unit-7/tf"];
-        let found = RecordedHost::Found("unit-7".into());
-        assert_eq!(find_in(FILE, &names), found);
-        assert_eq!(
-            find_in("unit-7_2026_05_04_10_20_30-part.mcap", &names),
-            found
-        );
-        assert_eq!(find_in(FILE, &["unit-7/imu"]), found);
-        assert_eq!(find_in(FILE, &["/unit-7/robot/cmd_vel"]), found);
+    fn the_host_is_read_from_its_record() {
+        assert_eq!(read(&[]), Ok(None));
+        let bare = recording_host("unit-7", "");
+        assert_eq!(read(std::slice::from_ref(&bare)), Ok(Some(host(None))));
+        let prefixed = recording_host("unit-7", "/unit-7");
+        assert_eq!(read(&[prefixed]), Ok(Some(host(Some("unit-7")))));
+        let mut extended = bare.clone();
+        extended.metadata.insert("other".into(), "1".into());
+        assert_eq!(read(&[bare, extended]), Ok(Some(host(None))));
     }
 
     #[test]
-    fn a_name_that_the_file_does_not_confirm_is_only_possible() {
-        let names = ["/unit-7/camera/h264", "/unit-7/imu"];
-        for path in [
-            "drive.mcap",
-            "unit-8_2026_05_04_10_20_30.mcap",
-            "unit-7_2026.mcap",
-            "",
+    fn records_that_differ_are_an_error() {
+        for (hostname, prefix) in [("unit-7", "/unit-7"), ("unit-8", "")] {
+            let error = read(&[
+                recording_host("unit-7", ""),
+                recording_host(hostname, prefix),
+            ]);
+            assert!(error.unwrap_err().contains("differ"));
+        }
+    }
+
+    #[test]
+    fn a_malformed_record_is_an_error() {
+        for prefix in [
+            "unit-7",
+            "/",
+            "//",
+            "/unit-7/",
+            "//unit-7",
+            "/unit-7/a",
+            " ",
         ] {
-            assert_eq!(
-                find_in(path, &names),
-                RecordedHost::Possible("unit-7".into()),
-                "{path}"
-            );
+            let error = read(&[recording_host("unit-7", prefix)]).unwrap_err();
+            assert!(error.contains("neither empty"), "{prefix}: {error}");
+        }
+        for prefix in ["/unit-8", "/Unit-7"] {
+            let error = read(&[recording_host("unit-7", prefix)]).unwrap_err();
+            assert!(error.contains("does not match"), "{prefix}: {error}");
+        }
+        for key in ["hostname", "topic_prefix"] {
+            let mut record = recording_host("unit-7", "");
+            record.metadata.remove(key);
+            let error = read(&[record]).unwrap_err();
+            assert!(error.ends_with(&format!("has no {key}")), "{error}");
         }
     }
 
     #[test]
-    fn a_hostname_on_some_of_the_topics_is_only_possible() {
-        for other in ["/imu", "/unit-8/imu", "/unit-7"] {
-            assert_eq!(
-                find_in(FILE, &["/unit-7/camera/h264", other]),
-                RecordedHost::Possible("unit-7".into()),
-                "{other}"
-            );
+    fn a_segment_shared_by_all_topics_is_reported() {
+        let names = ["/unit-7/camera/h264", "/unit-7/imu", "unit-7/tf"];
+        assert_eq!(shared(&names).as_deref(), Some("unit-7"));
+        for other in ["/imu", "/unit-8/imu", "/Unit-7/imu", "/unit-7", "//imu"] {
+            assert_eq!(shared(&["/unit-7/camera/h264", other]), None, "{other}");
         }
+        assert_eq!(shared(&["/imu"]), None);
+        assert_eq!(shared(&[]), None);
     }
 
     #[test]
-    fn the_first_segment_of_a_known_topic_is_not_a_hostname() {
+    fn the_first_segment_of_a_known_topic_is_not_reported() {
         let services = ServiceHandler::new();
         for topic in services.topics().chain(COMMAND_TOPICS) {
             let first = topic.split('/').next().unwrap();
-            let names = [format!("/{first}/a"), format!("/{first}/b")];
-            let names = names.each_ref().map(String::as_str);
-            assert_eq!(find_in(FILE, &names), RecordedHost::None, "{first}");
-            assert_eq!(
-                find_in(&format!("{first}_2026_05_04_10_20_30.mcap"), &names),
-                RecordedHost::Possible(first.into()),
-                "{first}"
-            );
-        }
-    }
-
-    #[test]
-    fn names_without_a_hostname_have_none() {
-        for names in [
-            &["/camera/h264", "/imu", "/tf"][..],
-            &["/imu"],
-            &["/cmd_vel", "/safety_stop"],
-            &["/costmap/map", "/costmap/obstacles/dynamic"],
-            &["/gripper/state", "/arm/state"],
-            &["//imu"],
-            &[],
-        ] {
-            assert_eq!(find_in(FILE, names), RecordedHost::None, "{names:?}");
-        }
-    }
-
-    #[test]
-    fn a_recording_without_hostnames_has_none() {
-        let names = topics(&["/unit-7/state"]);
-        let host = find(Path::new(FILE), &names, |_| false, || true);
-        assert_eq!(host, RecordedHost::None);
-    }
-
-    #[test]
-    fn a_recording_without_hostnames_is_known_by_its_metadata() {
-        for name in [CLOCK_SYNC_METADATA, "other"] {
-            let recording = || {
-                let mut recording = Recording::new();
-                recording.metadata(Metadata {
-                    name: name.into(),
-                    metadata: Default::default(),
-                });
-                recording.json("/unit-7/state", T0, "{}");
-                recording
-            };
-            let expected = name == CLOCK_SYNC_METADATA;
-            let data = recording().finish();
-            let summary = Summary::read(&data).unwrap();
-            assert_eq!(is_bare(&data, summary.as_ref()), expected);
-            assert_eq!(is_bare(&recording().truncated(), None), expected);
-        }
-    }
-
-    #[test]
-    fn the_file_name_gives_the_hostname_before_the_time() {
-        for (path, host) in [
-            (FILE, Some("unit-7")),
-            ("a_b_2026_05_04_10_20_30.mcap", Some("a_b")),
-            ("_2026_05_04_10_20_30.mcap", None),
-            ("unit-7_2026_05_04.mcap", None),
-            ("unit-7_2026_05_04_10_20_301.mcap", None),
-            ("unit-7.mcap", None),
-        ] {
-            assert_eq!(file_host(Path::new(path)), host, "{path}");
+            assert_eq!(shared(&[&format!("/{first}/a")]), None, "{first}");
         }
     }
 }

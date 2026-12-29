@@ -53,9 +53,13 @@ Topic names and selection:
 - The topics that command the robot, which are published only when released by name
 - Exclusion of the recorder's `/clock_step` topic
 
+### metadata.rs
+
+Reads the MCAP Metadata records with a given name through the summary, or by a scan of the file.
+
 ### recorded_host.rs
 
-Finds the hostname that the topic names of a recording start with. It is the first segment shared by all channels when the file is named `<hostname>_<time>`, no topic in `services.json` starts with it, and the file has no `clock_sync` Metadata record. A name that meets only some of this is kept, with a warning that names `--recorded-hostname`.
+Reads the `recording_host` Metadata record, which holds the `hostname` of the system that made the recording and the `topic_prefix` that its topics start with: empty, or `/<hostname>`. Without the record, it finds a first segment shared by all topics that no topic in `services.json` starts with. That segment is only reported in a warning.
 
 ### timeline.rs
 
