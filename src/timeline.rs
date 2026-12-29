@@ -18,6 +18,9 @@ const CLOCK_STEP_METADATA: &str = "clock_step";
 /// A gap longer than this many typical intervals is shortened to one.
 const LONG_GAP: i128 = 10;
 
+/// A gap of at most this many nanoseconds is never shortened.
+const SHORTEST_LONG_GAP: i128 = 0;
+
 /// A discontinuous change of the recorder's clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClockStep {
@@ -117,14 +120,17 @@ fn continuous_times(entries: &[Entry], steps: &[ClockStep]) -> Vec<i128> {
 
     let mut topics: HashMap<usize, Topic> = HashMap::new();
     let mut reached = 0;
+    let mut latest = None;
     entries
         .iter()
         .map(|entry| {
             let Some(id) = entry.topic else {
                 return i128::from(entry.log_time) - total[reached];
             };
-            let topic = topics.entry(id).or_insert(Topic {
-                steps: reached,
+            let topic = topics.entry(id).or_insert_with(|| Topic {
+                steps: latest.map_or(0, |latest| {
+                    steps_before(entry.log_time, latest, reached, steps, &total)
+                }),
                 previous: None,
             });
             while steps
@@ -135,9 +141,40 @@ fn continuous_times(entries: &[Entry], steps: &[ClockStep]) -> Vec<i128> {
             }
             topic.previous = Some(entry.log_time);
             reached = reached.max(topic.steps);
-            i128::from(entry.log_time) - total[topic.steps]
+            let time = i128::from(entry.log_time) - total[topic.steps];
+            latest = Some(time);
+            time
         })
         .collect()
+}
+
+/// Number of steps before the first message of a topic: of the numbers its
+/// log time allows, the one that places it closest to `latest`, the time of
+/// the message before it in the file, and then the one closest to `reached`.
+/// `total` holds the sum of the steps before each number.
+fn steps_before(
+    log_time: u64,
+    latest: i128,
+    reached: usize,
+    steps: &[ClockStep],
+    total: &[i128],
+) -> usize {
+    let half = |step: &ClockStep| step.step.unsigned_abs() / 2;
+    (0..=steps.len())
+        .filter(|count| {
+            let after_last = count.checked_sub(1).is_none_or(|last| {
+                log_time >= steps[last].after.saturating_sub(half(&steps[last]))
+            });
+            let before_next = steps
+                .get(*count)
+                .is_none_or(|next| log_time < next.before.saturating_add(half(next)));
+            after_last && before_next
+        })
+        .min_by_key(|count| {
+            let time = i128::from(log_time) - total[*count];
+            (time.abs_diff(latest), count.abs_diff(reached))
+        })
+        .unwrap_or(reached)
 }
 
 /// Median gap between consecutive messages of each topic.
@@ -180,7 +217,7 @@ fn shorten_long_gaps(entries: &[Entry], times: &mut [i128]) {
             .or(longest);
         if let (Some(previous), Some(interval)) = (previous, interval) {
             let gap = time - previous;
-            if gap > LONG_GAP * interval {
+            if gap > SHORTEST_LONG_GAP.max(LONG_GAP * interval) {
                 removed += gap - interval;
             }
         }
@@ -443,6 +480,50 @@ mod tests {
                 "step of {size} ns"
             );
         }
+    }
+
+    #[test]
+    fn a_topic_first_written_late_after_a_step_keeps_its_time() {
+        for size in [3600 * SEC as i64, -3600 * SEC as i64] {
+            let shifted = |t: u64| t.checked_add_signed(size).unwrap();
+            let mut messages = regular(0, T0, 100 * MS, 10);
+            messages.push((0, shifted(T0 + 1000 * MS)));
+            messages.push((1, T0 + 940 * MS));
+            messages.extend(regular(0, shifted(T0 + 1100 * MS), 100 * MS, 99));
+            messages.push((1, shifted(T0 + 10_940 * MS)));
+            let t = Timeline::new(&entries(&messages), &[step(T0 + 950 * MS, size)]);
+            let mut expected: Vec<_> = (0..=10).map(|i| i * 100 * MS).collect();
+            expected.push(940 * MS);
+            expected.extend((11..110).map(|i| i * 100 * MS));
+            expected.push(10_940 * MS);
+            assert_eq!(offsets(&t), expected, "step of {size} ns");
+        }
+    }
+
+    #[test]
+    fn a_topic_that_is_first_after_a_step_keeps_its_time() {
+        for size in [3600 * SEC as i64, -3600 * SEC as i64] {
+            let shifted = |t: u64| t.checked_add_signed(size).unwrap();
+            let mut messages = regular(0, T0, 100 * MS, 10);
+            messages.extend(regular(1, shifted(T0 + 1000 * MS), 100 * MS, 5));
+            messages.extend(regular(0, shifted(T0 + 1500 * MS), 100 * MS, 5));
+            let t = Timeline::new(&entries(&messages), &[step(T0 + 950 * MS, size)]);
+            assert_eq!(
+                offsets(&t),
+                (0..20).map(|i| i * 100 * MS).collect::<Vec<_>>(),
+                "step of {size} ns"
+            );
+        }
+    }
+
+    #[test]
+    fn a_step_long_after_a_topic_starts_does_not_move_it() {
+        let size = 5 * SEC as i64;
+        let mut messages = regular(0, T0, SEC, 5);
+        messages.extend(regular(1, T0 + 9 * SEC, SEC, 5));
+        messages.extend(regular(0, T0 + 105 * SEC, SEC, 5));
+        let t = Timeline::new(&entries(&messages), &[step(T0 + 99 * SEC, size)]);
+        assert_eq!(t.offset(0, 5), 9 * SEC);
     }
 
     #[test]
