@@ -3,8 +3,8 @@
 
 //! Checks in a real process that empty environment variables count as unset.
 //!
-//! Built with `harness = false`, so `main` is the only thread. `main` handles
-//! the options `cargo test` and `cargo nextest` use to list and select tests.
+//! `main` handles the options `cargo test` and `cargo nextest` use to list and
+//! select tests.
 #![allow(dead_code, unused_imports)]
 
 #[path = "../src/args.rs"]
@@ -131,7 +131,7 @@ fn assert_defaults(args: Args) {
 
 fn main() {
     let req = parse_request(std::env::args().skip(1));
-    // This binary has no #[ignore]d tests, so `--ignored` selects nothing.
+    // `--ignored` selects nothing.
     if req.list {
         if !req.ignored && selected(&req) {
             println!("{TEST_NAME}: test");

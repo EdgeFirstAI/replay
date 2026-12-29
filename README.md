@@ -123,6 +123,8 @@ These options can also be set through environment variables. [replay.default](re
 
 Replay joins Zenoh in a namespace named after the host, like the other EdgeFirst services, and publishes each recorded topic without its leading `/`: `/camera/h264` is published as `camera/h264`, which is `<hostname>/camera/h264` on the wire. `--topics`, `--ignore-topics`, `--dma-topic` and `--camera-image-topic` take the same names, with or without the leading `/`. Filters are Zenoh key expressions, so `camera/**` matches every camera topic.
 
+A recording whose topic names start with a hostname, such as `/<host>/camera/h264`, is published with that name inside the namespace, as `<hostname>/<host>/camera/h264`, and reaches no service.
+
 ### Topics that command the robot
 
 > [!WARNING]
@@ -166,11 +168,17 @@ Holding these topics back does not stop a running controller from acting on the 
 
 ### Timing
 
-Messages are sent with the gaps they were recorded with, divided by `--replay-speed`. A message logged before the first one is sent at once. Steps of the recorder's clock that are described by `clock_step` records are taken out. Any other pause longer than ten typical intervals of the topic that ends it is shortened to one interval, where the typical interval is the median gap between the messages of that topic. The `/clock_step` topic is not published.
+Messages are sent with the gaps they were recorded with, divided by `--replay-speed`. A message logged before the first one is sent at once. Steps of the recorder's clock that are described by `clock_step` records are taken out. Any other pause longer than ten typical intervals of the topic that ends it is shortened to one interval, where the typical interval is the median gap between the messages of that topic.
 
-Each sample carries the recorded publish time as its Zenoh timestamp, so recording a replay keeps the original acquisition times.
+This also shortens real pauses when the median gap of the topic that ends them is far below its period: a topic sent in bursts, a topic with two publishers, or a recording that holds only a topic with irregular gaps. Such a recording plays in less time than it covers.
 
-With `--restamp`, every time in the CDR messages and every sample timestamp is shifted by one amount, which makes the first published message current and keeps the gaps between stamps. Each loop uses a new amount. With a `--replay-speed` other than 1, stamps drift from the current time as the loop goes on, because their gaps are not scaled.
+A step back of the clock without a `clock_step` record is not detected: the messages after it are sent at once until the log time catches up.
+
+Samples are sent with Zenoh's default congestion control, which drops them when a subscriber or the network cannot keep up. The `/clock_step` topic is not published.
+
+Each sample carries the recorded publish time as its Zenoh timestamp, or the log time when no publish time was recorded, so recording a replay keeps the original acquisition times.
+
+With `--restamp`, every time in the CDR messages and every sample timestamp is shifted by one amount, which makes the first published message current and keeps the gaps between stamps. Clock steps and shortened pauses change when messages are sent, not the amount: after a step of an hour forward, stamps are an hour ahead of the current time for the rest of the loop, and after a step back they are an hour behind it. Each loop uses a new amount. With a `--replay-speed` other than 1, stamps drift from the current time as the loop goes on, because their gaps are not scaled.
 
 What `--restamp` shifts in a message:
 

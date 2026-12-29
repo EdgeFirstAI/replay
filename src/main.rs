@@ -283,7 +283,10 @@ fn replay(
                 continue;
             }
 
-            let mut publish_time = message.publish_time;
+            let mut publish_time = match message.publish_time {
+                0 => message.log_time,
+                time => time,
+            };
             if args.restamp {
                 restamper.shift(
                     &message.channel,
@@ -784,7 +787,7 @@ mod tests {
         assert!(plane.data.is_empty());
     }
     use crate::testing::{
-        clock_step_metadata, stamp_of, stamped, Loopback, Recording, MS, SEC, T0,
+        clock_step_metadata, stamp_of, stamped, warnings, Loopback, Recording, MS, SEC, T0,
     };
     use crate::topics::COMMAND_TOPICS;
     use zenoh::sample::Sample;
@@ -982,6 +985,100 @@ mod tests {
             }
         }
         assert!(stamp(4) - stamp(0) >= 300 * MS);
+    }
+
+    /// Replays `data` in a loop until `count` samples are received, and
+    /// returns them.
+    fn received_in_a_loop(data: &[u8], options: &[&str], count: usize) -> Vec<Sample> {
+        let sessions = Loopback::open();
+        let subscriber = sessions.observe();
+        let args = args(options);
+        let summary = Summary::read(data).unwrap();
+        let selection = select_topics(&args, get_topics(data, summary.as_ref()));
+        let run = AtomicBool::new(true);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                replay(
+                    &args,
+                    data,
+                    summary.as_ref(),
+                    &selection,
+                    &sessions.replay,
+                    &run,
+                )
+                .unwrap();
+            });
+            let samples = (0..count)
+                .map_while(|_| subscriber.recv_timeout(Duration::from_secs(5)).ok()?)
+                .collect();
+            run.store(false, Ordering::Relaxed);
+            samples
+        })
+    }
+
+    #[test]
+    fn command_topics_are_held_back_in_every_loop() {
+        let samples = received_in_a_loop(&recording_with_commands(), &[], 6);
+        assert_eq!(
+            keys(&samples),
+            ["unit/status", "unit/planner/plan"].repeat(3)
+        );
+    }
+
+    #[test]
+    fn releasing_a_command_topic_logs_a_warning() {
+        let recorded = || HashSet::from(["/cmd_vel".to_string(), "/imu".to_string()]);
+        let logged = warnings(|| {
+            select_topics(&args(&["--allow-command-topics", "cmd_vel"]), recorded());
+        });
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains("can move the robot") && logged[0].contains("cmd_vel"));
+        let logged = warnings(|| {
+            select_topics(&args(&[]), recorded());
+        });
+        assert!(logged.is_empty(), "{logged:?}");
+    }
+
+    #[test]
+    fn restamped_times_keep_a_clock_step() {
+        for size in [3600 * SEC as i64, -3600 * SEC as i64] {
+            let mut recording = Recording::new();
+            let id = recording.stamped_channel("/lidar/points");
+            for i in 0..10 {
+                let mut log_time = T0 + i * 50 * MS;
+                if i == 5 {
+                    recording.metadata(clock_step_metadata(T0 + 225 * MS, size));
+                }
+                if i >= 5 {
+                    log_time = log_time.checked_add_signed(size).unwrap();
+                }
+                recording.message(id, log_time, log_time, &stamped(log_time));
+            }
+            let start = unix_nanos(SystemTime::now());
+            let (samples, elapsed) = received(&recording.finish(), &["--one-shot", "--restamp"]);
+            assert_eq!(samples.len(), 10);
+            assert!(elapsed >= Duration::from_millis(450), "{elapsed:?}");
+            assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+
+            let first = stamp_of(&samples[0].payload().to_bytes());
+            assert!(first >= start && first - start < SEC);
+            for (i, sample) in samples.iter().enumerate() {
+                let step = if i < 5 { 0 } else { size };
+                let expected = first + i as u64 * 50 * MS;
+                let expected = expected.checked_add_signed(step).unwrap();
+                assert_eq!(stamp_of(&sample.payload().to_bytes()), expected);
+                assert_eq!(timestamp_nanos(sample), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_without_a_publish_time_carries_its_log_time() {
+        let mut recording = Recording::new();
+        let id = recording.stamped_channel("/imu");
+        recording.message(id, T0, 0, &stamped(T0));
+        let (samples, _) = received(&recording.finish(), &["--one-shot"]);
+        assert_eq!(timestamp_nanos(&samples[0]), T0);
     }
 
     #[test]
