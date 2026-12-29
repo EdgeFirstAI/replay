@@ -308,7 +308,7 @@ mod tests {
         let args = parse(&["--allow-command-topics", "cmd_vel /planner/goal_pose"]).unwrap();
         let released: Vec<_> = args.allow_command_topics.iter().flatten().collect();
         assert_eq!(released, ["cmd_vel", "planner/goal_pose"]);
-        for other in ["**", "planner/*", "odom", "all"] {
+        for other in ["**", "planner/*", "odom", "all", "/unit-7/cmd_vel"] {
             assert!(
                 parse(&["--allow-command-topics", other]).is_err(),
                 "{other}"

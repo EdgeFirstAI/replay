@@ -947,6 +947,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_command_is_released_by_the_name_it_is_published_under() {
+        let mut recording = Recording::new();
+        for topic in ["/robot/cmd_vel", "/imu"] {
+            recording.json(topic, T0, "{}");
+        }
+        let data = recording.finish();
+        let removed = ["--recorded-hostname", "robot"];
+        let release = |name| ["--allow-command-topics", name];
+        for (options, command) in [
+            (removed.to_vec(), None),
+            ([removed, release("cmd_vel")].concat(), Some("unit/cmd_vel")),
+            ([removed, release("robot/cmd_vel")].concat(), None),
+            (
+                release("robot/cmd_vel").to_vec(),
+                Some("unit/robot/cmd_vel"),
+            ),
+            (release("cmd_vel").to_vec(), None),
+        ] {
+            let (samples, _) = received(&data, &[&options[..], &["--one-shot"]].concat());
+            let expected: Vec<_> = command.into_iter().chain(["unit/imu"]).collect();
+            assert_eq!(keys(&samples), expected, "{options:?}");
+        }
+    }
+
     type Logged = Vec<(log::Level, String)>;
 
     /// The hostname to remove from a recording, and what is logged about it.
