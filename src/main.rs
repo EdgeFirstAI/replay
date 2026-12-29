@@ -6,6 +6,7 @@
 mod args;
 mod image_publish;
 mod output;
+mod recorded_host;
 mod restamp;
 mod schedule;
 mod services;
@@ -30,6 +31,7 @@ use log::{debug, error, info, warn};
 use mcap::{read::Options, Message, MessageStream, Summary};
 use memmap2::Mmap;
 use output::Output;
+use recorded_host::RecordedHost;
 use restamp::Restamper;
 use schedule::Schedule;
 use services::ServiceHandler;
@@ -49,7 +51,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use timeline::Timeline;
-use topics::Selection;
+use topics::{without_host, Selection};
 use tracing::{info_span, instrument};
 use tracing_subscriber::{layer::SubscriberExt as _, Layer as _, Registry};
 use tracy_client::{frame_mark, secondary_frame_mark};
@@ -103,7 +105,50 @@ fn messages(data: &[u8]) -> mcap::McapResult<impl Iterator<Item = Message<'stati
     }))
 }
 
-fn select_topics(args: &Args, recorded: HashSet<String>) -> Selection {
+/// Returns the hostname to remove from the recorded `topics` and logs it.
+fn hostname_to_remove(
+    args: &Args,
+    data: &[u8],
+    summary: Option<&Summary>,
+    topics: &HashSet<String>,
+    services: &ServiceHandler,
+) -> Option<String> {
+    let host = match &args.recorded_hostname {
+        Some(host) => {
+            if !topics.iter().any(|t| without_host(t, Some(host)).1) {
+                warn!("No recorded topic starts with the hostname {host}");
+                return None;
+            }
+            RecordedHost::Found(host.clone())
+        }
+        None => recorded_host::find(
+            &args.mcap,
+            topics,
+            |segment| services.is_known(segment),
+            || recorded_host::is_bare(data, summary),
+        ),
+    };
+    match host {
+        RecordedHost::Found(host) => {
+            info!("Removing the recorded hostname {host} from the topic names");
+            Some(host)
+        }
+        RecordedHost::Possible(name) => {
+            warn!(
+                "Recorded topics start with {name}, which is kept. \
+                 If it is a hostname, remove it with --recorded-hostname {name}"
+            );
+            None
+        }
+        RecordedHost::None => {
+            info!("The recorded topic names have no hostname to remove");
+            None
+        }
+    }
+}
+
+/// Selects the topics to publish. `host` is removed from the recorded names.
+fn select_topics(args: &Args, recorded: HashSet<String>, host: Option<&str>) -> Selection {
     let include: Vec<OwnedKeyExpr> = args.topics.iter().flatten().cloned().collect();
     let ignore: Vec<OwnedKeyExpr> = args.ignore_topics.iter().flatten().cloned().collect();
     let released: Vec<String> = args
@@ -122,7 +167,7 @@ fn select_topics(args: &Args, recorded: HashSet<String>) -> Selection {
         );
     }
 
-    let selection = topics::select(recorded, &include, &ignore, &released);
+    let selection = topics::select(recorded, &include, &ignore, &released, host);
     for topic in &selection.held_back {
         info!("Holding back {topic}, which commands the robot");
     }
@@ -185,13 +230,20 @@ fn main() {
     let summary = Summary::read(&mapped).ok().flatten();
     let topics = get_topics(&mapped, summary.as_ref());
 
+    let service_handler = ServiceHandler::new();
+    let host = hostname_to_remove(&args, &mapped, summary.as_ref(), &topics, &service_handler);
+    let host = host.as_deref();
+
     if args.list {
         if topics.is_empty() {
             println!("Did not find any topics in MCAP");
             return;
         }
         for t in topics {
-            println!("{}", t);
+            match without_host(&t, host) {
+                (name, true) => println!("/{name}"),
+                _ => println!("{t}"),
+            }
         }
         return;
     }
@@ -205,12 +257,13 @@ fn main() {
     })
     .expect("Error setting Ctrl-C handler");
 
-    let selection = select_topics(&args, topics);
+    let selection = select_topics(&args, topics, host);
 
-    let service_handler = ServiceHandler::new();
     if args.system {
         info!("Stopping system services before replay");
-        if let Err(e) = service_handler.stop_services(selection.publish.keys()) {
+        if let Err(e) =
+            service_handler.stop_services(selection.publish.values().map(|k| k.as_str()))
+        {
             error!("{e}");
             process::exit(1);
         }
@@ -812,6 +865,50 @@ mod tests {
         Args::parse_from(["edgefirst-replay", "test.mcap"].iter().chain(options))
     }
 
+    /// A recording of all command topics and two others, behind a hostname.
+    fn recording_with_hostname() -> Vec<u8> {
+        let mut recording = Recording::new();
+        for topic in COMMAND_TOPICS.iter().chain(&["camera/info", "status"]) {
+            recording.json(&format!("/unit-7/{topic}"), T0, "{}");
+        }
+        recording.finish()
+    }
+
+    #[test]
+    fn a_recorded_hostname_is_replaced_by_that_of_this_system() {
+        let options = ["--one-shot", "--recorded-hostname", "unit-7"];
+        let (samples, _) = received(&recording_with_hostname(), &options);
+        assert_eq!(keys(&samples), ["unit/camera/info", "unit/status"]);
+    }
+
+    #[test]
+    fn a_hostname_is_removed_from_a_file_named_after_it() {
+        let data = recording_with_hostname();
+        let summary = Summary::read(&data).unwrap();
+        let topics = get_topics(&data, summary.as_ref());
+        let services = ServiceHandler::new();
+        let host = |file: &str, options: &[&str]| {
+            let mut args = args(options);
+            args.mcap = file.into();
+            let mut host = None;
+            let logged = warnings(|| {
+                host = hostname_to_remove(&args, &data, summary.as_ref(), &topics, &services);
+            });
+            (host, logged)
+        };
+        let named = "unit-7_2026_05_04_10_20_30.mcap";
+        assert_eq!(host(named, &[]), (Some("unit-7".into()), vec![]));
+
+        let (removed, logged) = host("drive.mcap", &[]);
+        assert_eq!(removed, None);
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains("--recorded-hostname unit-7"));
+
+        let (removed, logged) = host(named, &["--recorded-hostname", "unit-8"]);
+        assert_eq!(removed, None);
+        assert_eq!(logged.len(), 1, "{logged:?}");
+    }
+
     /// Replays `data` and returns what a session without a namespace received,
     /// and how long the replay took.
     fn received(data: &[u8], options: &[&str]) -> (Vec<Sample>, Duration) {
@@ -819,7 +916,10 @@ mod tests {
         let subscriber = sessions.observe();
         let args = args(options);
         let summary = Summary::read(data).ok().flatten();
-        let selection = select_topics(&args, get_topics(data, summary.as_ref()));
+        let topics = get_topics(data, summary.as_ref());
+        let services = ServiceHandler::new();
+        let host = hostname_to_remove(&args, data, summary.as_ref(), &topics, &services);
+        let selection = select_topics(&args, topics, host.as_deref());
         let run = AtomicBool::new(true);
         let start = Instant::now();
         replay(
@@ -926,7 +1026,7 @@ mod tests {
         let subscriber = sessions.observe();
         let args = args(&["--one-shot"]);
         let summary = Summary::read(&data).unwrap();
-        let selection = select_topics(&args, get_topics(&data, summary.as_ref()));
+        let selection = select_topics(&args, get_topics(&data, summary.as_ref()), None);
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 while let Ok(Some(sample)) = subscriber.recv_timeout(Duration::from_secs(2)) {
@@ -976,7 +1076,7 @@ mod tests {
         let data = recording.finish();
         let sessions = Loopback::open();
         let args = args(&[]);
-        let selection = select_topics(&args, get_topics(&data, None));
+        let selection = select_topics(&args, get_topics(&data, None), None);
         let run = AtomicBool::new(true);
         let (done, finished) = std::sync::mpsc::channel();
         let ended = std::thread::scope(|scope| {
@@ -1025,7 +1125,7 @@ mod tests {
         let subscriber = sessions.observe();
         let args = args(&["--restamp"]);
         let summary = Summary::read(&data).unwrap();
-        let selection = select_topics(&args, get_topics(&data, summary.as_ref()));
+        let selection = select_topics(&args, get_topics(&data, summary.as_ref()), None);
         let run = AtomicBool::new(true);
         let samples: Vec<(Sample, u64)> = std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -1067,7 +1167,7 @@ mod tests {
         let subscriber = sessions.observe();
         let args = args(options);
         let summary = Summary::read(data).unwrap();
-        let selection = select_topics(&args, get_topics(data, summary.as_ref()));
+        let selection = select_topics(&args, get_topics(data, summary.as_ref()), None);
         let run = AtomicBool::new(true);
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -1102,12 +1202,16 @@ mod tests {
     fn releasing_a_command_topic_logs_a_warning() {
         let recorded = || HashSet::from(["/cmd_vel".to_string(), "/imu".to_string()]);
         let logged = warnings(|| {
-            select_topics(&args(&["--allow-command-topics", "cmd_vel"]), recorded());
+            select_topics(
+                &args(&["--allow-command-topics", "cmd_vel"]),
+                recorded(),
+                None,
+            );
         });
         assert_eq!(logged.len(), 1, "{logged:?}");
         assert!(logged[0].contains("can move the robot") && logged[0].contains("cmd_vel"));
         let logged = warnings(|| {
-            select_topics(&args(&[]), recorded());
+            select_topics(&args(&[]), recorded(), None);
         });
         assert!(logged.is_empty(), "{logged:?}");
     }

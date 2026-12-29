@@ -94,6 +94,7 @@ edgefirst-replay recording.mcap --system
 | `-t, --topics` | Topics to publish (space-separated) | All topics |
 | `-i, --ignore-topics` | Topics to ignore (space-separated) | - |
 | `--allow-command-topics` | Topics that command the robot to publish as well (space-separated) | - |
+| `--recorded-hostname` | Hostname to remove from the start of the recorded topic names | Found from the file name |
 | `--restamp` | Shift message stamps and sample timestamps to start at the current time | - |
 | `--dma-topic` | Synthesized CameraFrame topic | `camera/frame` |
 | `--camera-image-topic` | Decoded RGBA image topic, for example `camera/image` | Disabled |
@@ -114,6 +115,7 @@ These options can also be set through environment variables. [replay.default](re
 - `TOPICS` - Topics to publish (space-separated)
 - `IGNORE_TOPICS` - Topics to ignore (space-separated)
 - `ALLOW_COMMAND_TOPICS` - Topics that command the robot to publish as well (space-separated)
+- `RECORDED_HOSTNAME` - Hostname to remove from the start of the recorded topic names
 - `RESTAMP` - Shift stamps to the current time (`true` or `false`)
 - `CAMERA_IMAGE_TOPIC` - Decoded RGBA image topic
 - `RUST_LOG` - Log level
@@ -123,7 +125,22 @@ These options can also be set through environment variables. [replay.default](re
 
 Replay joins Zenoh in a namespace named after the host, like the other EdgeFirst services, and publishes each recorded topic without its leading `/`: `/camera/h264` is published as `camera/h264`, which is `<hostname>/camera/h264` on the wire. `--topics`, `--ignore-topics`, `--dma-topic` and `--camera-image-topic` take the same names, with or without the leading `/`. Filters are Zenoh key expressions, so `camera/**` matches every camera topic.
 
-A recording whose topic names start with a hostname, such as `/<host>/camera/h264`, is published with that name inside the namespace, as `<hostname>/<host>/camera/h264`, and reaches no service.
+### Recordings with a hostname in the topic names
+
+Recorder 1.8.0 stored topics with the hostname of the recording system, such as `/<host>/camera/h264`. Replay removes that hostname before anything else is done with the names, so the topic is published as `camera/h264` under the hostname of the system that runs replay. Filters, the topics that command the robot and `--system` all use the name without it, and `--list` prints it that way. The log says which hostname was removed, or that there was none.
+
+The names alone do not tell a hostname from the first part of a topic, so it is removed only when all of these are true:
+
+- The file still has the name the recorder gave it, `<host>_<year>_<month>_<day>_<hour>_<minute>_<second>.mcap`. Anything may follow the time.
+- Every topic in the file starts with that hostname.
+- It is not the first part of a topic that replay knows, such as `camera`.
+- The file has no `clock_sync` record. Recorders that write one store topics without a hostname.
+
+When the topics may start with a hostname but these are not all true, for example because the file was renamed or holds topics of several systems, the names are kept and a warning is logged. Such topics reach no service. Name the hostname to remove it from every topic that starts with it:
+
+```bash
+edgefirst-replay drive.mcap --recorded-hostname verdin-imx8mp-12345678
+```
 
 ### Topics that command the robot
 

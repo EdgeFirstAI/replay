@@ -114,6 +114,11 @@ pub struct Args {
     #[arg(long, env = "ALLOW_COMMAND_TOPICS", value_delimiter = ' ', value_parser = parse_command_topic)]
     pub allow_command_topics: Vec<Option<String>>,
 
+    /// Hostname that the recorded topic names start with, which is removed
+    /// from them. By default it is removed when the file is named after it
+    #[arg(long, env = "RECORDED_HOSTNAME", value_parser = parse_hostname)]
+    pub recorded_hostname: Option<String>,
+
     /// Shift message stamps and sample timestamps by one fixed amount per
     /// loop, so that the recording starts at the current time
     #[arg(long, env = "RESTAMP")]
@@ -180,6 +185,14 @@ fn parse_command_topic(topic: &str) -> Result<Option<String>, String> {
     } else {
         Err(format!("expected one of: {}", COMMAND_TOPICS.join(", ")))
     }
+}
+
+/// Parses a hostname, which is a single segment of a topic name.
+fn parse_hostname(name: &str) -> Result<String, String> {
+    let is_segment = !name.contains('/') && publish_key(name).is_some();
+    is_segment
+        .then(|| name.to_owned())
+        .ok_or_else(|| format!("'{name}' is not a hostname"))
 }
 
 /// Parses the topic of a generated stream. An empty string is kept.
@@ -441,6 +454,14 @@ mod tests {
         for (document, mut names) in documents {
             names.sort_unstable();
             assert_eq!(names, expected, "{document}");
+        }
+    }
+
+    #[test]
+    fn the_recorded_hostname_is_one_segment() {
+        assert_eq!(parse_hostname("unit-7"), Ok("unit-7".to_string()));
+        for name in ["", "/", "/unit-7", "unit-7/", "a/b", "*", "**", "a#b"] {
+            assert!(parse_hostname(name).is_err(), "{name}");
         }
     }
 }

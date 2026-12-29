@@ -37,25 +37,36 @@ impl ServiceHandler {
         }
     }
 
+    /// Whether a listed topic starts with `segment`.
+    pub fn is_known(&self, segment: &str) -> bool {
+        self.topics()
+            .any(|topic| topic.split('/').next() == Some(segment))
+    }
+
+    /// The listed topics.
+    pub fn topics(&self) -> impl Iterator<Item = &str> {
+        self.services.keys().map(String::as_str)
+    }
+
     /// Stops the services that publish any of `topics`, under both of their
     /// unit names. Units that are not installed or not running are skipped.
     /// Returns an error that names the first unit that could not be stopped.
-    pub fn stop_services<'a, I>(&self, topics: I) -> Result<(), String>
+    pub fn stop_services<I>(&self, topics: I) -> Result<(), String>
     where
-        I: IntoIterator<Item = &'a String>,
+        I: IntoIterator<Item: AsRef<str>>,
     {
         self.units(topics)
             .iter()
             .try_for_each(|unit| self.stop_unit(unit))
     }
 
-    fn units<'a, I>(&self, topics: I) -> BTreeSet<String>
+    fn units<I>(&self, topics: I) -> BTreeSet<String>
     where
-        I: IntoIterator<Item = &'a String>,
+        I: IntoIterator<Item: AsRef<str>>,
     {
         topics
             .into_iter()
-            .flat_map(|topic| self.topic_services(topic))
+            .flat_map(|topic| self.topic_services(topic.as_ref()).to_vec())
             .flat_map(|service| [service.clone(), format!("{UNIT_PREFIX}{service}")])
             .collect()
     }

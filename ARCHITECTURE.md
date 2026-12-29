@@ -48,10 +48,14 @@ Entry point and core replay logic:
 
 Topic names and selection:
 
-- The published key of a recorded topic: its name without the leading `/`
+- The published key of a recorded topic: its name without the leading `/` and without the recorded hostname, which is removed before the filters and the held-back list are applied
 - Include and ignore filters
 - The topics that command the robot, which are published only when released by name
 - Exclusion of the recorder's `/clock_step` topic
+
+### recorded_host.rs
+
+Finds the hostname that the topic names of a recording start with. It is the first segment shared by all channels when the file is named `<hostname>_<time>`, no topic in `services.json` starts with it, and the file has no `clock_sync` Metadata record. A name that meets only some of this is kept, with a warning that names `--recorded-hostname`.
 
 ### timeline.rs
 

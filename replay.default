@@ -65,6 +65,13 @@ IGNORE_TOPICS=""
 # Example: ALLOW_COMMAND_TOPICS="planner/goal_pose"
 ALLOW_COMMAND_TOPICS=""
 
+# Hostname to remove from the start of the recorded topic names, for recordings
+# that store topics as /<hostname>/camera/h264. When empty, it is removed only
+# if the file is still named <hostname>_<time>.mcap and every topic starts
+# with it.
+# Example: RECORDED_HOSTNAME="verdin-imx8mp-12345678"
+RECORDED_HOSTNAME=""
+
 # ---------------------------------------------------------------------------
 # Timestamps
 # ---------------------------------------------------------------------------

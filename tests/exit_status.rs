@@ -16,7 +16,7 @@ use std::{
 fn replay(name: &str, topic: &str, options: &[&str]) -> (Output, String) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     fs::create_dir_all(&dir).unwrap();
-    let recording = dir.join("recording.mcap");
+    let recording = dir.join(format!("{name}.mcap"));
     let mut writer = Writer::new(fs::File::create(&recording).unwrap()).unwrap();
     let channel_id = writer
         .add_channel(0, topic, "json", &BTreeMap::new())
@@ -70,4 +70,24 @@ fn replay_fails_when_the_file_cannot_be_opened() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn commands_in_a_file_named_after_its_hostname_are_held_back() {
+    let name = "unit-7_2026_05_04_10_20_30";
+    let (output, log) = replay(name, "/unit-7/cmd_vel", &["--one-shot"]);
+    assert_eq!(output.status.code(), Some(1), "{log}");
+    assert!(
+        log.contains("Removing the recorded hostname unit-7"),
+        "{log}"
+    );
+    assert!(log.contains("nothing was selected to publish"), "{log}");
+}
+
+#[test]
+fn topics_are_listed_without_the_recorded_hostname() {
+    let name = "unit-8_2026_05_04_10_20_30";
+    let (output, log) = replay(name, "/unit-8/camera/info", &["--list"]);
+    assert!(output.status.success(), "{log}");
+    assert!(log.lines().any(|line| line == "/camera/info"), "{log}");
 }

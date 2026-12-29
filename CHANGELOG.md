@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `--allow-command-topics` (env `ALLOW_COMMAND_TOPICS`) publishes the named topics that command the robot and logs a warning.
+- The hostname that recorder 1.8.0 stored in front of topic names is removed when the file is named after it, so that the topics are published under the hostname of the system that runs replay. `--recorded-hostname` (env `RECORDED_HOSTNAME`) names it for other files.
 - `--restamp` (env `RESTAMP`) shifts message stamps and sample timestamps by one fixed amount per loop, so that the recording starts at the current time.
 - Samples carry the recorded `publish_time` as their Zenoh timestamp.
 - `clock_step` records are honoured, and other pauses longer than ten typical intervals of the topic are shortened to one interval.
