@@ -30,7 +30,7 @@ const RGBA_ENCODING: &str = "rgba8";
 ///
 /// Owns a pre-allocated RGBA destination ring (never freed) and an
 /// inode-keyed source-tensor cache (populated lazily as new pool slots
-/// appear, never freed during a decoder session). The processor is created
+/// appear, freed when the decoder is replaced). The processor is created
 /// once and reused.
 pub struct HalImagePublisher {
     topic: String,
@@ -60,6 +60,13 @@ impl HalImagePublisher {
             ring_size: ring_size.max(1),
             cdr_scratch: Vec::new(),
             state: None,
+        }
+    }
+
+    /// Releases the source buffers of a decoder that is no longer used.
+    pub fn release_sources(&mut self) {
+        if let Some(ready) = &mut self.state {
+            ready.src_cache.clear();
         }
     }
 

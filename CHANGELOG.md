@@ -30,7 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** Minimum supported Rust version is now 1.94, declared as `rust-version` in `Cargo.toml` (EDGEAI-2196).
 - One H.264 decoder is opened before the first loop starts and used for the whole run, instead of one opened during each loop.
 - Decoded pictures are published from the first key frame of each loop on. The recorded video is published in full.
-- When no H.264 decoder can be opened, one error is logged instead of one per video message.
+- When the H.264 decoder cannot be opened or fails, one error is logged per loop instead of one per video message, the rest of the loop is published without pictures, and a new decoder is opened before the next loop.
+- A warning is logged for each loop in which the H.264 video has no key frame that can be recognised.
 
 ### Fixed
 

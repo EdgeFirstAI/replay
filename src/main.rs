@@ -300,7 +300,8 @@ fn main() {
 
     let named = env::var_os(DECODER_DEVICE);
     let device = decoder_device(&mapped, summary.as_ref(), &selection, named, &SystemDevices);
-    let backend = device.map(use_decoder_device);
+    // SAFETY: no other thread has been started.
+    let backend = device.map(|device| unsafe { use_decoder_device(device) });
 
     let _tracy = tracy_handle.map(|handle| {
         let client = tracy_client::Client::start();
@@ -332,14 +333,13 @@ fn main() {
     }
 
     let session = zenoh::open(args.clone()).wait().unwrap();
-    let decoder = backend.and_then(open_decoder);
     let result = replay(
         &args,
         &mapped,
         summary.as_ref(),
         &selection,
         &session,
-        decoder,
+        backend,
         &run,
     );
     drop(session);
@@ -383,8 +383,11 @@ fn decoder_device(
 }
 
 /// Names a device that was found in the environment, and returns the backend
-/// to open. No other thread may be running.
-fn use_decoder_device(device: DecoderDevice) -> CodecBackend {
+/// to open.
+///
+/// # Safety
+/// No other thread may be running.
+unsafe fn use_decoder_device(device: DecoderDevice) -> CodecBackend {
     match device {
         DecoderDevice::Named(name) => {
             info!("Decoding H.264 with {}", name.display());
@@ -405,14 +408,14 @@ fn use_decoder_device(device: DecoderDevice) -> CodecBackend {
 fn open_decoder(backend: CodecBackend) -> Option<VideoDecoder> {
     VideoDecoder::new(backend)
         .inspect_err(|e| {
-            error!("Could not open video decoder, H.264 is published without pictures: {e}");
+            error!("Could not open video decoder, H.264 is published without pictures in this loop: {e}");
         })
         .ok()
 }
 
 /// Publishes the selected topics of a recording on `session` until `run` is
-/// cleared, or once with `--one-shot`. H.264 is decoded with `video_decoder`
-/// from the first key frame of each pass.
+/// cleared, or once with `--one-shot`. H.264 is decoded with `backend` from the
+/// first key frame of each pass.
 ///
 /// # Errors
 ///
@@ -423,7 +426,7 @@ fn replay(
     summary: Option<&Summary>,
     selection: &Selection,
     session: &Session,
-    mut video_decoder: Option<VideoDecoder>,
+    backend: Option<CodecBackend>,
     run: &AtomicBool,
 ) -> Result<(), Box<dyn Error>> {
     let published = |topic: &str| selection.publish.contains_key(topic);
@@ -444,10 +447,19 @@ fn replay(
         ))
     };
 
+    let mut video_decoder: Option<VideoDecoder> = None;
+
     loop {
         info!("Replaying MCAP file {:?}", args.mcap);
-        if let Some(decoder) = &mut video_decoder {
-            decoder.start_pass();
+        if video_decoder.as_ref().is_some_and(VideoDecoder::has_failed) {
+            video_decoder = None;
+            if let Some(publisher) = &mut hal_publisher {
+                publisher.release_sources();
+            }
+        }
+        match &mut video_decoder {
+            Some(decoder) => decoder.start_pass(),
+            None => video_decoder = backend.and_then(open_decoder),
         }
 
         let mut has_h264 = false;
@@ -540,6 +552,9 @@ fn replay(
             args.tracy.then(frame_mark);
         }
 
+        if let Some(decoder) = &video_decoder {
+            decoder.end_pass();
+        }
         if first.is_none() {
             return Err("nothing was selected to publish".into());
         }

@@ -90,7 +90,9 @@ H.264 and JPEG decoding:
 
 - Hardware V4L2 mem2mem decoder via videostream (`Decoder::create_ex`)
 - One decoder for the whole run, opened before the clock of the first loop starts
-- At the start of each loop, input that was not decoded is dropped, and nothing is decoded until a message with a sequence parameter set or an IDR slice
+- A decoder that fails is not used for the rest of the loop. It is replaced, on the same device, before the clock of the next loop starts, and so is one that could not be opened
+- At the start of each loop, input that was not decoded is dropped, and nothing is decoded until a message with a sequence parameter set or an IDR slice in Annex B format. A loop without one ends with a warning
+- Pictures sent to the decoder and pictures it returned are counted. Those still in the decoder when a loop ends, at most 20, are dropped when they come out in the next one
 - Transient OUTPUT-queue backpressure retries
 - JPEG decode through `edgefirst-codec` into a pre-allocated NV12 dma-buf ring
 
@@ -100,6 +102,7 @@ Finds the device that decodes H.264, before any other thread is started, and nam
 
 - A device already named there is used without a search
 - `VIDIOC_QUERYCAP` is sent to each `/dev/video*` device in numeric order, and `VIDIOC_ENUM_FMT` only to memory-to-memory devices. No other request is made
+- The search is repeated for up to two seconds while no decoder is found and a device answers `ENODEV`
 - Without such a device, the Hantro backend is opened by name, which does not search the video devices
 - There is no search when no selected topic holds H.264 video
 

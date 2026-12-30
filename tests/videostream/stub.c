@@ -2,8 +2,14 @@
 // Copyright 2026 Au-Zone Technologies Inc.
 
 // Decoder functions of libvideostream without a decoder. Each call is written
-// to the file named by STUB_LOG. Creating a decoder takes 1.5 s, and
-// each decode call takes 100 ms until the decoder gets its first key frame.
+// to the file named by STUB_LOG. Creating a decoder takes 1.5 s, and each
+// decode call takes 100 ms until the decoder gets its first key frame.
+//
+// STUB_CREATE_FAILS: number of times that no decoder can be created
+// STUB_FAIL_AT:      decode call from which the first decoder fails
+// STUB_HOLD:         number of pictures that stay in the decoder
+//
+// The width of a picture is the byte before the last one of its data.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -12,8 +18,22 @@
 #include <string.h>
 #include <unistd.h>
 
+#define MAX_PICTURES 256
+
 static int decoder;
+static int created;
+static int calls;
 static int has_key_frame;
+static int pictures[MAX_PICTURES];
+static int first_picture;
+static int end_picture;
+
+static int
+setting(const char* name)
+{
+    const char* value = getenv(name);
+    return value ? atoi(value) : 0;
+}
 
 static void
 write_log(const char* call, const char* detail, unsigned int number)
@@ -30,9 +50,11 @@ vsl_decoder_create_ex(uint32_t codec, int fps, uint32_t backend)
     (void) fps;
     const char* device = getenv("VSL_V4L2_DECODER_DEV");
     write_log("create", device && *device ? device : "-", backend);
-    if (getenv("STUB_FAILS")) { return NULL; }
+    if (created++ < setting("STUB_CREATE_FAILS")) { return NULL; }
     usleep(1500 * 1000);
+    calls         = 0;
     has_key_frame = 0;
+    first_picture = end_picture = 0;
     return &decoder;
 }
 
@@ -50,12 +72,26 @@ vsl_decode_frame(void*         dec,
     if (length > 4 && !memcmp(bytes, "\0\0\0\1", 4)) {
         kind = (bytes[4] & 0x1f) == 7 ? "key" : "delta";
     }
+    *used  = 0;
+    *frame = NULL;
+    calls++;
+    if (created == 1 && setting("STUB_FAIL_AT") &&
+        calls >= setting("STUB_FAIL_AT")) {
+        write_log("error", kind, length);
+        return 1;
+    }
+
     write_log("decode", kind, length);
     if (!strcmp(kind, "key")) { has_key_frame = 1; }
     if (!has_key_frame) { usleep(100 * 1000); }
-    *used  = bytes[length - 1] == 0xEE ? length - 1 : length;
-    *frame = NULL;
-    return 0;
+    *used = bytes[length - 1] == 0xEE ? length - 1 : length;
+
+    if (strcmp(kind, "other")) {
+        pictures[end_picture++ % MAX_PICTURES] = bytes[length - 2];
+    }
+    if (end_picture - first_picture <= setting("STUB_HOLD")) { return 0; }
+    *frame = &pictures[first_picture++ % MAX_PICTURES];
+    return 4;
 }
 
 int
@@ -64,4 +100,44 @@ vsl_decoder_release(void* dec)
     (void) dec;
     write_log("release", "-", 0);
     return 0;
+}
+
+void
+vsl_frame_release(void* frame)
+{
+    (void) frame;
+}
+
+int
+vsl_frame_handle(const void* frame)
+{
+    (void) frame;
+    return 0;
+}
+
+int
+vsl_frame_width(const void* frame)
+{
+    return *(const int*) frame;
+}
+
+int
+vsl_frame_height(const void* frame)
+{
+    (void) frame;
+    return 2;
+}
+
+int
+vsl_frame_stride(const void* frame)
+{
+    (void) frame;
+    return 256;
+}
+
+uint32_t
+vsl_frame_fourcc(const void* frame)
+{
+    (void) frame;
+    return 'N' | 'V' << 8 | '1' << 16 | '2' << 24;
 }

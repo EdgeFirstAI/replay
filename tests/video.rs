@@ -1,10 +1,12 @@
 // Copyright 2026 Au-Zone Technologies Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Use of the H.264 decoder by the program, with a stand-in for
-//! libvideostream.
+//! Use of the H.264 decoder by the program, with stand-ins for libvideostream
+//! and the video devices.
 
-use edgefirst_schemas::{builtin_interfaces::Time, foxglove_msgs::FoxgloveCompressedVideo};
+use edgefirst_schemas::{
+    builtin_interfaces::Time, edgefirst_msgs::CameraFrame, foxglove_msgs::FoxgloveCompressedVideo,
+};
 use mcap::{records::MessageHeader, Writer};
 use std::{
     collections::BTreeMap,
@@ -12,7 +14,7 @@ use std::{
     io::Cursor,
     net::TcpListener,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command},
     time::{Duration, SystemTime},
 };
 use zenoh::{Config, Wait};
@@ -29,8 +31,9 @@ const IMU_SAMPLES: u64 = 200;
 /// Decode call for the byte that is left after the last frame.
 const LEFTOVER: &str = "decode other 1";
 
-/// Two seconds of `/imu` at 100 Hz and `/camera/h264` at 30 Hz.
-fn recording(format: &str) -> Vec<u8> {
+/// Two seconds of `/imu` at 100 Hz and `/camera/h264` at 30 Hz. The seconds in
+/// the stamp of a video frame are its index.
+fn recording(format: &str, key_frames: bool) -> Vec<u8> {
     let mut writer = Writer::new(Cursor::new(Vec::new())).unwrap();
     let schema = writer
         .add_schema("foxglove_msgs/msg/CompressedVideo", "ros2msg", b"")
@@ -46,19 +49,23 @@ fn recording(format: &str) -> Vec<u8> {
         messages.push((T0 + i * 10 * MS, imu, b"{}".to_vec()));
     }
     for i in 0..FRAMES {
-        let nal_type = match i % 30 == FIRST_KEY_FRAME {
-            true => 0x67,
-            false => 0x41,
-        };
         let last = match i == FRAMES - 1 {
             true => 0xEE,
             false => 0x55,
         };
+        let mut nals = match key_frames && i % 30 == FIRST_KEY_FRAME {
+            true => vec![0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x65],
+            false => vec![0, 0, 0, 1, 0x41],
+        };
+        nals.extend([0x80, i as u8, last]);
         let mut data = Vec::new();
         FoxgloveCompressedVideo::builder()
-            .stamp(Time { sec: 1, nanosec: 0 })
+            .stamp(Time {
+                sec: i as i32,
+                nanosec: 0,
+            })
             .frame_id("camera")
-            .data(&[0, 0, 0, 1, nal_type, 1, 2, last])
+            .data(&nals)
             .format(format)
             .encode_into_vec(&mut data)
             .unwrap();
@@ -78,36 +85,48 @@ fn recording(format: &str) -> Vec<u8> {
     writer.into_inner().into_inner()
 }
 
-/// The program with a recording and the stand-in library.
+/// Builds a library from a C file of the tests.
+fn build(dir: &Path, name: &str) -> PathBuf {
+    let library = dir.join(format!("lib{name}.so"));
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/videostream");
+    let built = Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&library)
+        .arg(source.join(format!("{name}.c")))
+        .arg("-ldl")
+        .status()
+        .unwrap();
+    assert!(built.success());
+    library
+}
+
+/// The program with a recording and the stand-in libraries.
 struct Program {
     dir: PathBuf,
     command: Command,
 }
 
 impl Program {
-    fn new(name: &str, format: &str) -> Self {
+    fn new(name: &str, recording: &[u8]) -> Self {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let library = dir.join("libvideostream.so");
-        let built = Command::new("cc")
-            .args(["-shared", "-fPIC", "-o"])
-            .arg(&library)
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/videostream/stub.c"
-            ))
-            .status()
-            .unwrap();
-        assert!(built.success());
+        let library = build(&dir, "stub");
+        let devices = build(&dir, "devices");
         let file = dir.join("recording.mcap");
-        fs::write(&file, recording(format)).unwrap();
+        fs::write(&file, recording).unwrap();
 
         let mut command = Command::new(env!("CARGO_BIN_EXE_edgefirst-replay"));
         command
-            .env_remove(DEVICE)
+            .env_clear()
+            .env(
+                "LD_LIBRARY_PATH",
+                std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default(),
+            )
+            .env("LD_PRELOAD", devices)
             .env("VIDEOSTREAM_LIBRARY", library)
             .env("STUB_LOG", dir.join("calls"))
+            .env("STUB_DEVICES", "ced")
             .arg(file)
             .args(["--no-multicast-scouting", "--listen", "tcp/127.0.0.1:0"]);
         Self { dir, command }
@@ -138,106 +157,221 @@ impl Drop for Running {
     }
 }
 
+/// What a session received from a program that replays in a loop.
+struct Received {
+    /// Age of the oldest `/imu` message of each loop.
+    ages: Vec<Duration>,
+    /// Number of `/camera/h264` messages.
+    frames: u64,
+    /// Index and stamp of the decoded pictures of each loop.
+    pictures: Vec<Vec<(u64, u64)>>,
+    log: String,
+}
+
+impl Program {
+    /// Replays `loops` times with `--restamp`.
+    fn run_loops(&mut self, loops: usize) -> Received {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port();
+        let endpoint = format!("tcp/127.0.0.1:{port}");
+        let mut config = Config::default();
+        for (key, value) in [
+            ("scouting/multicast/enabled", "false"),
+            ("scouting/gossip/enabled", "false"),
+            ("listen/endpoints", &format!("[\"{endpoint}\"]")),
+        ] {
+            config.insert_json5(key, value).unwrap();
+        }
+        let session = zenoh::open(config).wait().unwrap();
+        let subscriber = session.declare_subscriber("**").wait().unwrap();
+
+        let log = self.dir.join("log");
+        self.command
+            .args(["--restamp", "--connect", &endpoint])
+            .stdout(fs::File::create(&log).unwrap());
+        let running = Running(self.command.spawn().unwrap());
+        let mut received = Received {
+            ages: vec![Duration::ZERO; loops],
+            frames: 0,
+            pictures: vec![vec![]; loops],
+            log: String::new(),
+        };
+        let mut imu = 0;
+        while imu < loops * IMU_SAMPLES as usize {
+            let sample = subscriber.recv_timeout(Duration::from_secs(10));
+            let sample = sample.unwrap().expect("a sample within 10 s");
+            let key = sample.key_expr().as_str();
+            let current = imu / IMU_SAMPLES as usize;
+            if key.ends_with("camera/h264") {
+                received.frames += 1;
+            } else if key.ends_with("camera/frame") {
+                let payload = sample.payload().to_bytes();
+                let picture = CameraFrame::<&[u8]>::from_cdr(&payload).unwrap();
+                let index = picture.tensor().shape().nth(1).unwrap() as u64;
+                received.pictures[current].push((index, picture.stamp().sec as u64));
+            } else {
+                let sent = sample.timestamp().unwrap().get_time().to_system_time();
+                let age = SystemTime::now().duration_since(sent).unwrap_or_else(|e| {
+                    let ahead = e.duration();
+                    assert!(ahead < Duration::from_millis(20), "{ahead:?} ahead");
+                    Duration::ZERO
+                });
+                received.ages[current] = received.ages[current].max(age);
+                imu += 1;
+            }
+        }
+        drop(running);
+        received.log = fs::read_to_string(log).unwrap();
+        println!("oldest message of each loop: {:?}", received.ages);
+        received
+    }
+}
+
+const ON_TIME: Duration = Duration::from_millis(500);
+
+/// Index and stamp of the pictures of one loop, when each is returned `hold`
+/// messages late.
+fn pictures(hold: u64) -> Vec<(u64, u64)> {
+    let indices = FIRST_KEY_FRAME..FRAMES - hold;
+    indices.map(|i| (i, i + hold)).collect()
+}
+
 #[test]
 fn messages_are_on_time_in_every_loop_while_video_is_decoded() {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .unwrap()
-        .port();
-    let endpoint = format!("tcp/127.0.0.1:{port}");
-    let mut config = Config::default();
-    for (key, value) in [
-        ("scouting/multicast/enabled", "false"),
-        ("scouting/gossip/enabled", "false"),
-        ("listen/endpoints", &format!("[\"{endpoint}\"]")),
-    ] {
-        config.insert_json5(key, value).unwrap();
-    }
-    let session = zenoh::open(config).wait().unwrap();
-    let subscriber = session.declare_subscriber("**").wait().unwrap();
-
-    const LOOPS: u64 = 3;
-    let mut program = Program::new("loops", "h264");
-    let options = ["--restamp", "--connect", &endpoint];
-    let child = program.command.args(options).stdout(Stdio::null()).spawn();
-    let running = Running(child.unwrap());
-    let mut ages = Vec::new();
-    let mut frames = 0;
-    while (ages.len() as u64) < LOOPS * IMU_SAMPLES {
-        let sample = subscriber.recv_timeout(Duration::from_secs(10));
-        let sample = sample.unwrap().expect("a sample within 10 s");
-        if sample.key_expr().as_str().ends_with("camera/h264") {
-            frames += 1;
-            continue;
-        }
-        let sent = sample.timestamp().unwrap().get_time().to_system_time();
-        ages.push(SystemTime::now().duration_since(sent).unwrap_or_default());
-    }
-    drop(running);
-
-    for (i, ages) in ages.chunks(IMU_SAMPLES as usize).enumerate() {
-        let oldest = ages.iter().max().unwrap();
-        println!("loop {i}: oldest sample {oldest:?}");
-    }
-    let oldest = ages.iter().max().unwrap();
-    assert!(*oldest < Duration::from_millis(500), "{oldest:?}");
-    assert_eq!(frames, LOOPS * FRAMES);
+    const LOOPS: usize = 3;
+    let mut program = Program::new("loops", &recording("h264", true));
+    let received = program.run_loops(LOOPS);
+    assert!(received.ages.iter().all(|age| *age < ON_TIME));
+    assert_eq!(received.frames, LOOPS as u64 * FRAMES);
+    assert_eq!(received.pictures, vec![pictures(0); LOOPS]);
 
     assert_eq!(program.calls("create").len(), 1);
     let mut fed = program.calls("decode");
     fed.retain(|call| call != LEFTOVER);
     let per_loop = (FRAMES - FIRST_KEY_FRAME) as usize;
-    assert!(fed.len() > per_loop * (LOOPS as usize - 1));
+    assert!(fed.len() >= per_loop * LOOPS);
     for fed in fed.chunks(per_loop) {
-        assert_eq!(fed[0], "decode key 8");
+        assert!(fed[0].starts_with("decode key"), "{fed:?}");
         assert!(!fed.iter().any(|call| call.contains("other")), "{fed:?}");
     }
 }
 
 #[test]
-fn a_named_decoder_device_is_used() {
-    let mut program = Program::new("named", "h264");
-    program.command.env(DEVICE, "/dev/video77");
-    program.run(&["--one-shot", "--replay-speed", "20"]);
-    assert_eq!(program.calls("create"), ["create /dev/video77 0"]);
+fn pictures_left_in_the_decoder_are_not_published_in_the_next_loop() {
+    let mut program = Program::new("held", &recording("h264", true));
+    program.command.env("STUB_HOLD", "3");
+    let received = program.run_loops(3);
+    assert_eq!(received.pictures, vec![pictures(3); 3]);
+    assert_eq!(program.calls("create").len(), 1);
+}
+
+#[test]
+fn a_decoder_that_fails_is_replaced_before_the_next_loop() {
+    let mut program = Program::new("broken", &recording("h264", true));
+    program.command.env("STUB_FAIL_AT", "11");
+    let received = program.run_loops(3);
+    assert!(received.ages.iter().all(|age| *age < ON_TIME));
+    assert_eq!(received.frames, 3 * FRAMES);
+    assert_eq!(received.pictures[0], pictures(0)[..10]);
+    assert_eq!(received.pictures[1..], [pictures(0), pictures(0)]);
+    assert_eq!(program.calls("create"), ["create /dev/video2 0"; 2]);
     assert_eq!(program.calls("release").len(), 1);
 }
 
 #[test]
-fn the_library_never_searches_for_a_decoder() {
-    for (name, device) in [("unset", None), ("empty", Some(""))] {
-        let mut program = Program::new(name, "h264");
-        if let Some(device) = device {
-            program.command.env(DEVICE, device);
-        }
-        program.run(&["--one-shot", "--replay-speed", "20"]);
-        let created = program.calls("create");
-        let hantro = created == ["create - 1"];
-        let found = created.len() == 1 && created[0].starts_with("create /dev/video");
-        assert!(hantro || found, "{created:?}");
+fn a_decoder_that_could_not_be_opened_is_tried_again_in_the_next_loop() {
+    let mut program = Program::new("late", &recording("h264", true));
+    program.command.env("STUB_CREATE_FAILS", "1");
+    let received = program.run_loops(2);
+    assert!(received.ages.iter().all(|age| *age < ON_TIME));
+    assert_eq!(received.pictures, [vec![], pictures(0)]);
+    assert_eq!(program.calls("create"), ["create /dev/video2 0"; 2]);
+    let errors = received.log.matches("Could not open video decoder");
+    assert_eq!(errors.count(), 1);
+}
+
+const ONCE: [&str; 3] = ["--one-shot", "--replay-speed", "20"];
+
+#[test]
+fn video_without_a_key_frame_is_reported_once() {
+    for (key_frames, warnings) in [(true, 0), (false, 1)] {
+        let name = format!("key_frames_{key_frames}");
+        let mut program = Program::new(&name, &recording("h264", key_frames));
+        let log = program.run(&ONCE);
+        assert_eq!(log.matches("No key frame").count(), warnings, "{log}");
     }
 }
 
 #[test]
-fn a_replay_without_h264_opens_no_decoder() {
-    for (name, format, options) in [
-        ("not_selected", "h264", &["--ignore-topics", "camera/h264"]),
-        ("other_format", "h265", &["--ignore-topics", "camera/jpeg"]),
+fn a_named_decoder_device_is_used() {
+    let mut program = Program::new("named", &recording("h264", true));
+    program.command.env(DEVICE, "/dev/video77");
+    program.run(&ONCE);
+    assert_eq!(program.calls("create"), ["create /dev/video77 0"]);
+    assert_eq!(program.calls("release").len(), 1);
+    assert!(program.calls("device").is_empty());
+}
+
+#[test]
+fn the_library_is_given_the_decoder_that_was_found() {
+    for (name, device) in [("unset", None), ("empty", Some(""))] {
+        let mut program = Program::new(name, &recording("h264", true));
+        if let Some(device) = device {
+            program.command.env(DEVICE, device);
+        }
+        program.run(&ONCE);
+        assert_eq!(program.calls("create"), ["create /dev/video2 0"]);
+        let requests = [
+            "device 0 QUERYCAP",
+            "device 1 QUERYCAP",
+            "device 1 ENUM_FMT",
+            "device 1 ENUM_FMT",
+            "device 2 QUERYCAP",
+            "device 2 ENUM_FMT",
+        ];
+        assert_eq!(program.calls("device"), requests);
+    }
+}
+
+#[test]
+fn the_library_does_not_search_when_no_decoder_is_found() {
+    for (name, device) in [("none", None), ("none_empty", Some(""))] {
+        let mut program = Program::new(name, &recording("h264", true));
+        program.command.env("STUB_DEVICES", "ce");
+        if let Some(device) = device {
+            program.command.env(DEVICE, device);
+        }
+        program.run(&ONCE);
+        assert_eq!(program.calls("create"), ["create - 1"]);
+    }
+}
+
+#[test]
+fn a_replay_without_h264_touches_no_video_device() {
+    let h264 = recording("h264", true);
+    let h265 = recording("h265", true);
+    for (name, recording, options) in [
+        (
+            "not_selected",
+            &h264,
+            &["--ignore-topics", "camera/h264"][..],
+        ),
+        ("other_format", &h265, &[]),
+        ("listed", &h264, &["--list"]),
     ] {
-        let mut program = Program::new(name, format);
-        program.run(&[&["--one-shot", "--replay-speed", "20"], &options[..]].concat());
+        let mut program = Program::new(name, recording);
+        program.run(&[&ONCE, options].concat());
         assert!(program.calls("").is_empty());
     }
-    let mut program = Program::new("listed", "h264");
-    program.run(&["--list"]);
-    assert!(program.calls("").is_empty());
 }
 
 #[test]
 fn a_decoder_that_cannot_be_opened_is_reported_once() {
-    let mut program = Program::new("fails", "h264");
-    program.command.env("STUB_FAILS", "1");
-    let log = program.run(&["--one-shot", "--replay-speed", "20"]);
+    let mut program = Program::new("fails", &recording("h264", true));
+    program.command.env("STUB_CREATE_FAILS", "9");
+    let log = program.run(&ONCE);
     assert_eq!(log.matches("Could not open video decoder").count(), 1);
     assert_eq!(program.calls("create").len(), 1);
 }

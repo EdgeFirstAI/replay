@@ -6,8 +6,8 @@
 //! Devices are asked for their capabilities, and memory-to-memory devices also
 //! for their formats. No buffer or format is changed on any device.
 
-use log::debug;
-use nix::fcntl::OFlag;
+use log::warn;
+use nix::{errno::Errno, fcntl::OFlag};
 use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
@@ -17,6 +17,8 @@ use std::{
         unix::fs::{FileTypeExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
+    thread::sleep,
+    time::Duration,
 };
 
 const CAP_VIDEO_M2M_MPLANE: u32 = 0x4000;
@@ -30,6 +32,10 @@ const PIX_FMT_H264: u32 = u32::from_le_bytes(*b"H264");
 
 /// Most formats that are read from one device.
 const MAX_FORMATS: u32 = 64;
+
+/// Number of searches while a device is not ready, and the time between them.
+const SEARCHES: usize = 11;
+const SEARCH_INTERVAL: Duration = Duration::from_millis(200);
 
 /// The video devices of a system.
 pub trait Devices {
@@ -72,35 +78,46 @@ impl DecoderDevice {
         if let Some(named) = named.filter(|n| !n.is_empty()) {
             return Self::Named(named);
         }
-        let mut paths = devices.paths().into_iter();
-        match paths.find(|path| decodes_h264(devices, path)) {
-            Some(path) => Self::Found(path),
-            None => Self::Missing,
-        }
+        search(devices).map_or(Self::Missing, Self::Found)
     }
 }
 
-fn decodes_h264(devices: &impl Devices, path: &Path) -> bool {
-    let capabilities = devices
-        .open(path)
-        .and_then(|node| Ok((node.capabilities()?, node)));
-    let (capabilities, node) = match capabilities {
-        Ok(v) => v,
-        Err(e) => {
-            debug!("Skipping video device {}: {e}", path.display());
-            return false;
+/// Finds the first device that decodes H.264. The search is repeated for up to
+/// two seconds while there is none and a device reports `ENODEV`.
+fn search(devices: &impl Devices) -> Option<PathBuf> {
+    for remaining in (0..SEARCHES).rev() {
+        let mut is_ready = true;
+        for path in devices.paths() {
+            match decodes_h264(devices, &path) {
+                Ok(true) => return Some(path),
+                Ok(false) => {}
+                Err(e) if remaining > 0 && e.raw_os_error() == Some(Errno::ENODEV as i32) => {
+                    is_ready = false;
+                }
+                Err(e) => warn!("Could not query video device {}: {e}", path.display()),
+            }
         }
-    };
+        if is_ready {
+            break;
+        }
+        sleep(SEARCH_INTERVAL);
+    }
+    None
+}
+
+fn decodes_h264(devices: &impl Devices, path: &Path) -> io::Result<bool> {
+    let node = devices.open(path)?;
+    let capabilities = node.capabilities()?;
     let buf_type = if capabilities & CAP_VIDEO_M2M_MPLANE != 0 {
         BUF_TYPE_VIDEO_OUTPUT_MPLANE
     } else if capabilities & CAP_VIDEO_M2M != 0 {
         BUF_TYPE_VIDEO_OUTPUT
     } else {
-        return false;
+        return Ok(false);
     };
-    (0..MAX_FORMATS)
+    Ok((0..MAX_FORMATS)
         .map_while(|index| node.format(buf_type, index).ok())
-        .any(|format| format == PIX_FMT_H264)
+        .any(|format| format == PIX_FMT_H264))
 }
 
 /// The `/dev/video*` devices.
@@ -223,6 +240,8 @@ pub mod tests {
         /// Capabilities, queue and the formats of that queue.
         M2m(u32, u32, &'static [u32]),
         Unusable,
+        /// Decodes H.264 once it was opened this many times before.
+        Late(usize),
     }
 
     const DECODER: Fake = Fake::M2m(CAP_VIDEO_M2M, BUF_TYPE_VIDEO_OUTPUT, &[HEVC, PIX_FMT_H264]);
@@ -248,7 +267,10 @@ pub mod tests {
         fn open(&self, path: &Path) -> io::Result<Fake> {
             let index = self.paths().iter().position(|p| p == path).unwrap();
             self.opened.borrow_mut().push(path.into());
+            let opened = self.opened.borrow().iter().filter(|p| *p == path).count();
             match self.nodes[index] {
+                Fake::Late(before) if opened <= before => Err(Errno::ENODEV.into()),
+                Fake::Late(_) => Ok(DECODER),
                 Fake::Unusable => Err(io::ErrorKind::PermissionDenied.into()),
                 node => Ok(node),
             }
@@ -306,6 +328,14 @@ pub mod tests {
         assert_eq!(search(&[]), (DecoderDevice::Missing, 0));
         let nodes = [Fake::Capture, ENCODER, Fake::Unusable];
         assert_eq!(search(&nodes), (DecoderDevice::Missing, 3));
+    }
+
+    #[test]
+    fn a_device_that_is_not_ready_is_tried_again() {
+        let nodes = [Fake::Capture, Fake::Late(2)];
+        assert_eq!(search(&nodes), (DecoderDevice::Found(path(1)), 6));
+        let nodes = [Fake::Late(usize::MAX)];
+        assert_eq!(search(&nodes), (DecoderDevice::Missing, SEARCHES));
     }
 
     #[test]

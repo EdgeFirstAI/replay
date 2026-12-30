@@ -124,11 +124,13 @@ These options can also be set through environment variables. [replay.default](re
 
 ### Video decoding
 
-When the replayed topics include H.264 video, replay publishes the decoded pictures on `--dma-topic` as well as the recorded video. The decoder is opened before the first loop starts and is used for the whole run.
+When the replayed topics include H.264 video, replay publishes the decoded pictures on `--dma-topic` as well as the recorded video. The decoder is opened before the first loop starts and is used for the whole run. When it cannot be opened, or fails during a loop, replay logs an error, publishes everything except the pictures for the rest of that loop, and opens a new one before the next loop starts.
 
-Replay uses the device named by `VSL_V4L2_DECODER_DEV`. Without it, replay looks through `/dev/video*` for a memory-to-memory device that accepts H.264. It only reads the capabilities of each device, and the formats of memory-to-memory devices. When there is no such device, replay tries the Hantro library. When that fails too, it logs an error and publishes everything except the pictures.
+Replay uses the device named by `VSL_V4L2_DECODER_DEV`. Without it, replay looks through `/dev/video*` for a memory-to-memory device that accepts H.264. It only reads the capabilities of each device, and the formats of memory-to-memory devices. While a device reports that it is not ready, the search is repeated for up to two seconds. When there is no such device, replay uses the Hantro library. The choice is made once, when replay starts: restart replay when the device appears later.
 
 A recording often starts between two key frames. Each loop publishes the recorded video in full, and the pictures from the first key frame on.
+
+The video must be an Annex B stream, where each NAL unit follows a start code. A key frame is recognised by an IDR slice or a sequence parameter set. Streams with length-prefixed NAL units, and streams that are only refreshed gradually without either of these, are published without pictures, and a warning is logged at the end of each loop.
 
 No video device is opened when the replayed topics hold no H.264 video, or with `--list`.
 
