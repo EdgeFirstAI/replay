@@ -31,12 +31,16 @@ const IMU_SAMPLES: u64 = 200;
 /// Decode call for the byte that is left after the last frame.
 const LEFTOVER: &str = "decode other 1";
 
+/// Definition of the messages with a video frame.
+const VIDEO: &[u8] =
+    b"builtin_interfaces/Time timestamp\nstring frame_id\nuint8[] data\nstring format\n";
+
 /// Two seconds of `/imu` at 100 Hz and `/camera/h264` at 30 Hz. The seconds in
 /// the stamp of a video frame are its index.
 fn recording(format: &str, key_frames: bool) -> Vec<u8> {
     let mut writer = Writer::new(Cursor::new(Vec::new())).unwrap();
     let schema = writer
-        .add_schema("foxglove_msgs/msg/CompressedVideo", "ros2msg", b"")
+        .add_schema("foxglove_msgs/msg/CompressedVideo", "ros2msg", VIDEO)
         .unwrap();
     let metadata = BTreeMap::new();
     let imu = writer.add_channel(0, "/imu", "json", &metadata).unwrap();
@@ -165,7 +169,8 @@ struct Received {
     ahead: Duration,
     /// Number of `/camera/h264` messages.
     frames: u64,
-    /// Index and stamp of the decoded pictures of each loop.
+    /// Index of the decoded pictures of each loop, and of the frame in that
+    /// loop with the same stamp.
     pictures: Vec<Vec<(u64, u64)>>,
     log: String,
 }
@@ -198,9 +203,11 @@ impl Program {
             ages: vec![Duration::ZERO; loops],
             ahead: Duration::ZERO,
             frames: 0,
-            pictures: vec![vec![]; loops],
+            pictures: vec![],
             log: String::new(),
         };
+        let mut stamps = vec![vec![]; loops];
+        let mut pictures = vec![vec![]; loops];
         let mut imu = 0;
         while imu < loops * IMU_SAMPLES as usize {
             let sample = subscriber.recv_timeout(Duration::from_secs(10));
@@ -208,12 +215,15 @@ impl Program {
             let key = sample.key_expr().as_str();
             let current = imu / IMU_SAMPLES as usize;
             if key.ends_with("camera/h264") {
+                let payload = sample.payload().to_bytes();
+                let video = FoxgloveCompressedVideo::<&[u8]>::from_cdr(&payload).unwrap();
+                stamps[current].push(video.stamp());
                 received.frames += 1;
             } else if key.ends_with("camera/frame") {
                 let payload = sample.payload().to_bytes();
                 let picture = CameraFrame::<&[u8]>::from_cdr(&payload).unwrap();
                 let index = picture.tensor().shape().nth(1).unwrap() as u64;
-                received.pictures[current].push((index, picture.stamp().sec as u64));
+                pictures[current].push((index, picture.stamp()));
             } else {
                 let sent = sample.timestamp().unwrap().get_time().to_system_time();
                 let age = SystemTime::now().duration_since(sent).unwrap_or_else(|e| {
@@ -225,6 +235,11 @@ impl Program {
             }
         }
         drop(running);
+        for (pictures, stamps) in pictures.iter().zip(&stamps) {
+            let frame = |stamp: &Time| stamps.iter().position(|s| s == stamp).unwrap() as u64;
+            let pictures = pictures.iter().map(|(index, stamp)| (*index, frame(stamp)));
+            received.pictures.push(pictures.collect());
+        }
         received.log = fs::read_to_string(log).unwrap();
         println!("oldest message of each loop: {:?}", received.ages);
         received
@@ -233,11 +248,11 @@ impl Program {
 
 const ON_TIME: Duration = Duration::from_millis(500);
 
-/// Index and stamp of the pictures of one loop, when each is returned `hold`
-/// messages late.
+/// The pictures of one loop with their own stamps, when the last `hold` stay
+/// in the decoder.
 fn pictures(hold: u64) -> Vec<(u64, u64)> {
     let indices = FIRST_KEY_FRAME..FRAMES - hold;
-    indices.map(|i| (i, i + hold)).collect()
+    indices.map(|i| (i, i)).collect()
 }
 
 #[test]
@@ -263,11 +278,53 @@ fn messages_are_on_time_in_every_loop_while_video_is_decoded() {
 
 #[test]
 fn pictures_left_in_the_decoder_are_not_published_in_the_next_loop() {
-    let mut program = Program::new("held", &recording("h264", true));
-    program.command.env("STUB_HOLD", "3");
-    let received = program.run_loops(3);
-    assert_eq!(received.pictures, vec![pictures(3); 3]);
-    assert_eq!(program.calls("create").len(), 1);
+    for hold in 1..=3 {
+        let name = format!("held_{hold}");
+        let mut program = Program::new(&name, &recording("h264", true));
+        program.command.env("STUB_HOLD", hold.to_string());
+        let received = program.run_loops(3);
+        assert_eq!(received.pictures, vec![pictures(hold); 3]);
+        assert_eq!(program.calls("create").len(), 1);
+    }
+}
+
+#[test]
+fn lost_pictures_do_not_shift_the_stamps_of_later_ones() {
+    const HOLD: usize = 2;
+    let skipped = 20..FIRST_KEY_FRAME + 30;
+    for (name, setting, lost, sent) in [
+        ("held_lossy", "STUB_LOSE", 20..21, 1),
+        ("held_skips", "STUB_SKIP_FROM", skipped, HELD + 1),
+    ] {
+        let mut program = Program::new(name, &recording("h264", true));
+        program.command.envs([("STUB_HOLD", "2"), (setting, "20")]);
+        let received = program.run_loops(1);
+
+        let kept = pictures_except(|index| lost.contains(&index));
+        let returned = kept.len() - HOLD;
+        assert_eq!(received.pictures[0].len(), returned);
+        for (n, (index, stamp)) in received.pictures[0].iter().enumerate() {
+            assert_eq!(*index, kept[n].0);
+            let is_waiting = (lost.start - HOLD as u64..lost.start).contains(index);
+            let late = if is_waiting { sent } else { 0 };
+            assert_eq!(*stamp, index + late, "{name}");
+        }
+    }
+}
+
+#[test]
+fn stamps_are_late_by_the_pictures_a_decoder_starts_to_hold() {
+    let mut program = Program::new("holds_more", &recording("h264", true));
+    program
+        .command
+        .envs([("STUB_HOLD", "2"), ("STUB_HOLD_MORE_FROM", "30")]);
+    let received = program.run_loops(2);
+    let late = |from: u64| {
+        let pictures = pictures(3).into_iter();
+        pictures.map(move |(i, stamp)| (i, stamp + u64::from(i >= from)))
+    };
+    let expected = [late(28).collect::<Vec<_>>(), late(0).collect()];
+    assert_eq!(received.pictures, expected);
 }
 
 #[test]

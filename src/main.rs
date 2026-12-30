@@ -610,7 +610,7 @@ fn stream_h264(
     let Some(video_decoder) = video_decoder else {
         return;
     };
-    let frame = match video_decoder.decode_h264_msg(video.data()) {
+    let (frame, stamp) = match video_decoder.decode_h264_msg(video.data(), video.stamp()) {
         Ok(Some(f)) => f,
         Ok(None) => return,
         Err(e) => {
@@ -619,7 +619,6 @@ fn stream_h264(
         }
     };
 
-    let stamp = video.stamp();
     let frame_id = video.frame_id();
 
     if let Err(e) = publish_frame_camera(

@@ -15,8 +15,10 @@
 use edgefirst_codec::{peek_info, DecodeOptions, ImageDecoder, ImageLoad};
 use edgefirst_hal::image::ImageProcessor;
 use edgefirst_hal::tensor::{DType, PixelFormat, TensorDyn};
+use edgefirst_schemas::builtin_interfaces::Time;
 use log::{error, info, trace, warn};
 use std::{
+    collections::VecDeque,
     error::Error,
     thread::sleep,
     time::{Duration, Instant},
@@ -94,8 +96,15 @@ impl VideoDecoder {
         Ok(self.decoder.crop()?)
     }
 
-    /// Decode one H264 message and return the next NV12 frame, if any. There is
-    /// none before the first key frame of a pass, or after a failure.
+    /// Decode one H264 message with `stamp` and return the next NV12 frame, if
+    /// any, with its stamp. There is none before the first key frame of a pass,
+    /// or after a failure.
+    ///
+    /// The stamp is that of the message as many pictures back as the decoder
+    /// held when it held the fewest. It is late by the pictures that the decoder
+    /// holds beyond that, and for a picture that was in the decoder when it lost
+    /// others, by the lost ones. It is early by the pictures that were lost
+    /// before the decoder returned the first one.
     ///
     /// The returned `Frame` borrows a slot from the VPU pool — keep it alive
     /// across the publish call(s) so the receiver can still open its fd.
@@ -113,11 +122,15 @@ impl VideoDecoder {
     ///
     /// When the decoder still fails after the last attempt. It is not used
     /// again.
-    pub fn decode_h264_msg(&mut self, data: &[u8]) -> Result<Option<Frame>, Box<dyn Error>> {
+    pub fn decode_h264_msg(
+        &mut self,
+        data: &[u8],
+        stamp: Time,
+    ) -> Result<Option<(Frame, Time)>, Box<dyn Error>> {
         if self.has_failed {
             return Ok(None);
         }
-        let frame = self.decode(data)?;
+        let frame = self.decode(data, stamp)?;
         if self.pictures.is_silent() {
             if self.pictures.pause() {
                 warn!("The video decoder returned nothing, waiting for the next key frame");
@@ -134,7 +147,11 @@ impl VideoDecoder {
         Ok(frame)
     }
 
-    fn decode(&mut self, data: &[u8]) -> Result<Option<Frame>, Box<dyn Error>> {
+    fn decode(
+        &mut self,
+        data: &[u8],
+        stamp: Time,
+    ) -> Result<Option<(Frame, Time)>, Box<dyn Error>> {
         const MAX_RETRIES: usize = 20;
         const MAX_RETRY_TIME: Duration = Duration::from_secs(1);
         const RETRY_SLEEP: Duration = Duration::from_millis(5);
@@ -147,7 +164,7 @@ impl VideoDecoder {
         }
         self.needs_key_frame = false;
         if has_picture(data) {
-            self.pictures.add();
+            self.pictures.add(stamp);
         }
         self.last_data.extend_from_slice(data);
         let mut consumed = 0;
@@ -177,11 +194,11 @@ impl VideoDecoder {
 
                     if let Some(f) = frame {
                         self.frame_count += 1;
-                        if !self.pictures.returned() {
+                        let Some(stamp) = self.pictures.returned() else {
                             continue;
-                        }
+                        };
                         self.last_data.drain(..consumed);
-                        return Ok(Some(f));
+                        return Ok(Some((f, stamp)));
                     }
 
                     if used == 0 {
@@ -218,7 +235,8 @@ fn most_held(backend: CodecBackend) -> usize {
     }
 }
 
-/// Counts the pictures that the decoder has not returned.
+/// Counts the pictures that the decoder has not returned, and finds the stamps
+/// of those that it returns.
 struct Pictures {
     most_held: usize,
     /// Pictures in data that the decoder has not taken.
@@ -229,6 +247,10 @@ struct Pictures {
     /// Pictures added since one was returned or a pause started.
     silence: usize,
     is_paused: bool,
+    /// Stamps of the last pictures added, without those dropped unsent.
+    stamps: VecDeque<Time>,
+    /// Fewest pictures waiting after one was returned.
+    lag: usize,
 }
 
 impl Pictures {
@@ -240,10 +262,16 @@ impl Pictures {
             old: 0,
             silence: 0,
             is_paused: false,
+            stamps: VecDeque::new(),
+            lag: most_held,
         }
     }
 
-    fn add(&mut self) {
+    fn add(&mut self, stamp: Time) {
+        self.stamps.push_back(stamp);
+        if self.stamps.len() > self.most_held + 1 {
+            self.stamps.pop_front();
+        }
         self.unsent += 1;
         self.silence += 1;
     }
@@ -254,14 +282,23 @@ impl Pictures {
         self.unsent = 0;
     }
 
-    /// Counts a returned picture. Returns whether it belongs to this pass.
-    fn returned(&mut self) -> bool {
+    /// Counts a returned picture. Returns its stamp if it belongs to this pass.
+    fn returned(&mut self) -> Option<Time> {
         self.silence = 0;
         self.is_paused = false;
         self.sent = self.sent.saturating_sub(1);
         let is_old = self.old > 0;
         self.old = self.old.saturating_sub(1);
-        !is_old
+        self.lag = self.lag.min(self.waiting());
+        let newest = self.stamps.len().checked_sub(1)?;
+        let stamp = self.stamps[newest.saturating_sub(self.lag)];
+        (!is_old).then_some(stamp)
+    }
+
+    fn drop_unsent(&mut self) {
+        let sent = self.stamps.len().saturating_sub(self.unsent);
+        self.stamps.truncate(sent);
+        self.unsent = 0;
     }
 
     fn waiting(&self) -> usize {
@@ -281,7 +318,7 @@ impl Pictures {
     /// Starts a pause, and drops the pictures that were not sent. Returns
     /// false when nothing was returned since the last one.
     fn pause(&mut self) -> bool {
-        self.unsent = 0;
+        self.drop_unsent();
         self.silence = 0;
         !std::mem::replace(&mut self.is_paused, true)
     }
@@ -291,7 +328,7 @@ impl Pictures {
     }
 
     fn start_pass(&mut self) {
-        self.unsent = 0;
+        self.drop_unsent();
         self.silence = 0;
         self.is_paused = false;
         self.old = self.sent;
@@ -370,7 +407,11 @@ impl JpegStream {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_picture, starts_decoding, Pictures};
+    use super::{has_picture, starts_decoding, Pictures, Time};
+
+    fn at(sec: i32) -> Time {
+        Time { sec, nanosec: 0 }
+    }
 
     #[test]
     fn decoding_starts_at_a_parameter_set_or_an_idr_slice() {
@@ -403,21 +444,63 @@ mod tests {
     #[test]
     fn pictures_of_an_earlier_pass_are_recognised() {
         let mut pictures = Pictures::new(4);
-        for _ in 0..4 {
-            pictures.add();
+        for i in 0..4 {
+            pictures.add(at(i));
             pictures.send();
         }
-        assert!(pictures.returned());
-        pictures.add();
+        assert_eq!(pictures.returned(), Some(at(0)));
+        pictures.add(at(4));
         assert!(!pictures.too_many());
         pictures.start_pass();
-        for _ in 0..2 {
-            pictures.add();
+        for i in 5..7 {
+            pictures.add(at(i));
             pictures.send();
         }
         assert!(pictures.too_many());
         let current: Vec<_> = (0..5).map(|_| pictures.returned()).collect();
-        assert_eq!(current, [false, false, false, true, true]);
+        assert_eq!(current, [None, None, None, Some(at(5)), Some(at(6))]);
         assert_eq!(pictures.waiting(), 0);
+    }
+
+    #[test]
+    fn a_picture_returned_before_data_is_taken_has_its_own_stamp() {
+        let mut pictures = Pictures::new(12);
+        for i in 0..3 {
+            pictures.add(at(i));
+            pictures.send();
+        }
+        assert_eq!(pictures.returned(), Some(at(0)));
+        pictures.add(at(3));
+        assert_eq!(pictures.returned(), Some(at(1)));
+        pictures.add(at(4));
+        pictures.send();
+        assert_eq!(pictures.returned(), Some(at(2)));
+    }
+
+    #[test]
+    fn stamps_follow_a_decoder_that_holds_fewer_pictures() {
+        let mut pictures = Pictures::new(12);
+        for i in 0..3 {
+            pictures.add(at(i));
+            pictures.send();
+        }
+        let stamps: Vec<_> = (0..3).map(|_| pictures.returned()).collect();
+        assert_eq!(stamps, [Some(at(0)), Some(at(1)), Some(at(2))]);
+        pictures.add(at(3));
+        pictures.send();
+        assert_eq!(pictures.returned(), Some(at(3)));
+    }
+
+    #[test]
+    fn stamps_of_dropped_input_are_not_used() {
+        let mut pictures = Pictures::new(12);
+        pictures.add(at(0));
+        pictures.send();
+        pictures.add(at(1));
+        assert!(pictures.pause());
+        pictures.add(at(2));
+        pictures.send();
+        assert_eq!(pictures.returned(), Some(at(0)));
+        assert_eq!(pictures.returned(), Some(at(2)));
     }
 }

@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Replay finds the H.264 decoder by reading device capabilities and formats only, and names it to libvideostream in `VSL_V4L2_DECODER_DEV` unless it is already set. A device that cannot be opened is reported and tried again before the next loop, and Hantro is used only when there is no such device or `VSL_CODEC_BACKEND` is `hantro`. Buffers are no longer requested on camera devices.
+- Pictures decoded from H.264 carry the stamp of their own video message instead of that of a later one that made the decoder return them.
 - Messages are no longer sent late at the start of each loop while the H.264 decoder is opened.
 - Environment variables that are set but empty, such as `CONNECT=""` and `LISTEN=""` in `replay.default`, are treated as not set instead of stopping replay at startup.
 - A message logged before the first one no longer stalls the replay.

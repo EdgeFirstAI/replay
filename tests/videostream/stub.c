@@ -9,6 +9,7 @@
 // STUB_FAIL_AT:      decode call from which the first decoder fails
 // STUB_FAIL_MS:      time that each of these failed calls takes
 // STUB_HOLD:         number of pictures that stay in the decoder
+// STUB_HOLD_MORE_FROM: picture from which one more stays in the decoder
 // STUB_LOSE:         picture that is never returned
 // STUB_LOSE_EVERY:   pictures divisible by this number are never returned
 // STUB_SKIP_FROM:    picture from which none is returned until a key frame
@@ -109,7 +110,12 @@ vsl_decode_frame(void*         dec,
     if (strcmp(kind, "other") && !is_lost(bytes[length - 2], kind)) {
         pictures[end_picture++ % MAX_PICTURES] = bytes[length - 2];
     }
-    if (end_picture - first_picture <= setting("STUB_HOLD")) { return 0; }
+    static int more;
+    if (getenv("STUB_HOLD_MORE_FROM") && strcmp(kind, "other") &&
+        bytes[length - 2] == setting("STUB_HOLD_MORE_FROM")) {
+        more = 1;
+    }
+    if (end_picture - first_picture <= setting("STUB_HOLD") + more) { return 0; }
     *frame = &pictures[first_picture++ % MAX_PICTURES];
     return 4;
 }

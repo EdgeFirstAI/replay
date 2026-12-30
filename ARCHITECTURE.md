@@ -96,6 +96,7 @@ H.264 and JPEG decoding:
 - A decoder with more pictures outstanding than it can hold, because it lost some, is used to the end of the loop and then replaced
 - At the start of each loop, input that was not decoded is dropped, and nothing is decoded until a message with a sequence parameter set or an IDR slice in Annex B format. A loop without one ends with a warning
 - Messages with a picture that the decoder took, and pictures it returned, are counted. Those still in the decoder when a loop ends are dropped when they come out in the next one. The decoder holds at most 12 with V4L2 (4 input and 8 picture buffers in videostream). For Hantro, whose buffers depend on the stream, 19 is an estimate: 16 reference pictures, the current one and 2 more
+- A picture gets the stamp of the message as many pictures back as the decoder held when it held the fewest, so lost pictures do not shift the stamps of the ones after them. The stamp is late when the decoder starts to hold more, and for pictures that were in the decoder when it lost others. It is early when pictures were lost before the decoder returned its first one
 - Transient OUTPUT-queue backpressure retries
 - JPEG decode through `edgefirst-codec` into a pre-allocated NV12 dma-buf ring
 
