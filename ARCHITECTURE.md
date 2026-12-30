@@ -102,6 +102,7 @@ H.264 and JPEG decoding:
     - Early by the difference, up to the number lost, once the decoder holds fewer pictures after it lost some
     - Early when pictures were lost before the decoder returned its first one: by as many, and by the messages that were ignored in between. The stamp is never from more pictures back than the decoder can hold
     - Late by the other pictures, after a message with several pictures, which counts as one, while they are in the decoder. The next loop then starts with as many pictures of the previous one, which have stamps of the new loop or are dropped when it has none yet
+    - That of another picture, for a picture that the decoder returns again or out of order in a damaged stretch of the video
 - Transient OUTPUT-queue backpressure retries
 - JPEG decode through `edgefirst-codec` into a pre-allocated NV12 dma-buf ring
 

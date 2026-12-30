@@ -117,6 +117,8 @@ impl VideoDecoder {
     ///   by the others while they are in the decoder. The next pass then starts
     ///   with as many pictures of this one, which have stamps of that pass or
     ///   are not returned when it has none yet.
+    /// - For a picture that the decoder returns again or out of order, in a
+    ///   damaged stretch of the video, it is that of another picture.
     ///
     /// The third and fourth last for as long as the decoder is used, and the
     /// second and fifth can. That can be the whole run.
