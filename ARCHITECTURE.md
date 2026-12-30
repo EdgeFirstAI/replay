@@ -90,7 +90,8 @@ H.264 and JPEG decoding:
 
 - Hardware V4L2 mem2mem decoder via videostream (`Decoder::create_ex`)
 - One decoder for the whole run, opened before the clock of the first loop starts
-- A decoder that fails is not used for the rest of the loop. It is replaced, on the same device, before the clock of the next loop starts, and so is one that could not be opened
+- A decoder that fails is not used for the rest of the loop. One that could not be opened is tried again, on the same device, before the clock of the next loop starts
+- A decoder that failed, or that returned nothing for more pictures than it can hold, is replaced before the next loop's clock starts; one that stops later in a loop than that is replaced one loop later
 - A decoder that returns nothing for more pictures than it can hold gets no input until the next key frame. When it returns nothing after that either, it has failed
 - A decoder with more pictures outstanding than it can hold, because it lost some, is used to the end of the loop and then replaced
 - At the start of each loop, input that was not decoded is dropped, and nothing is decoded until a message with a sequence parameter set or an IDR slice in Annex B format. A loop without one ends with a warning
