@@ -228,11 +228,6 @@ pub struct Loopback {
 
 impl Loopback {
     pub fn open() -> Self {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .unwrap()
-            .port();
-        let endpoint = format!("[\"tcp/127.0.0.1:{port}\"]");
         let open = |settings: &[(&str, &str)]| {
             let mut config = Config::default();
             let isolated = [
@@ -242,10 +237,17 @@ impl Loopback {
             for (key, value) in isolated.iter().chain(settings) {
                 config.insert_json5(key, value).unwrap();
             }
-            zenoh::open(config).wait().unwrap()
+            zenoh::open(config).wait()
         };
-        let replay = open(&[("listen/endpoints", &endpoint), ("namespace", "\"unit\"")]);
-        let observer = open(&[("listen/endpoints", "[]"), ("connect/endpoints", &endpoint)]);
+        let listen = |_| {
+            let address = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr());
+            let endpoint = format!("[\"tcp/{}\"]", address.unwrap());
+            let session = open(&[("listen/endpoints", &endpoint), ("namespace", "\"unit\"")]);
+            Some((endpoint, session.ok()?))
+        };
+        let (endpoint, replay) = (0..10).find_map(listen).expect("a free port");
+        let observer =
+            open(&[("listen/endpoints", "[]"), ("connect/endpoints", &endpoint)]).unwrap();
         Self { replay, observer }
     }
 

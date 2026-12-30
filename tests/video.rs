@@ -201,20 +201,20 @@ struct Received {
 impl Program {
     /// Replays `loops` times with `--restamp`.
     fn run_loops(&mut self, loops: usize) -> Received {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .unwrap()
-            .port();
-        let endpoint = format!("tcp/127.0.0.1:{port}");
-        let mut config = Config::default();
-        for (key, value) in [
-            ("scouting/multicast/enabled", "false"),
-            ("scouting/gossip/enabled", "false"),
-            ("listen/endpoints", &format!("[\"{endpoint}\"]")),
-        ] {
-            config.insert_json5(key, value).unwrap();
-        }
-        let session = zenoh::open(config).wait().unwrap();
+        let listen = |_| {
+            let address = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr());
+            let endpoint = format!("tcp/{}", address.unwrap());
+            let mut config = Config::default();
+            for (key, value) in [
+                ("scouting/multicast/enabled", "false"),
+                ("scouting/gossip/enabled", "false"),
+                ("listen/endpoints", &format!("[\"{endpoint}\"]")),
+            ] {
+                config.insert_json5(key, value).unwrap();
+            }
+            Some((endpoint, zenoh::open(config).wait().ok()?))
+        };
+        let (endpoint, session) = (0..10).find_map(listen).expect("a free port");
         let subscriber = session.declare_subscriber("**").wait().unwrap();
 
         let log = self.dir.join("log");
@@ -245,7 +245,7 @@ impl Program {
             } else if key.ends_with("camera/frame") {
                 let payload = sample.payload().to_bytes();
                 let picture = CameraFrame::<&[u8]>::from_cdr(&payload).unwrap();
-                let index = picture.tensor().shape().nth(1).unwrap() as u64;
+                let index = picture.tensor().shape().nth(1).unwrap();
                 pictures[current].push((index, picture.stamp()));
             } else {
                 let sent = sample.timestamp().unwrap().get_time().to_system_time();
