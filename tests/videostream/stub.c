@@ -10,6 +10,8 @@
 // STUB_FAIL_MS:      time that each of these failed calls takes
 // STUB_HOLD:         number of pictures that stay in the decoder
 // STUB_HOLD_MORE_FROM: picture from which one more stays in the decoder
+// STUB_READY_FIRST:  a key frame releases the pictures before it, and a
+//                    released picture is returned before data is taken
 // STUB_LOSE:         picture that is never returned
 // STUB_LOSE_EVERY:   pictures divisible by this number are never returned
 // STUB_SKIP_FROM:    picture from which none is returned until a key frame
@@ -33,6 +35,8 @@ static int has_key_frame;
 static int pictures[MAX_PICTURES];
 static int first_picture;
 static int end_picture;
+static int end_released;
+static int held;
 
 static int
 setting(const char* name)
@@ -60,7 +64,7 @@ vsl_decoder_create_ex(uint32_t codec, int fps, uint32_t backend)
     usleep(1500 * 1000);
     calls         = 0;
     has_key_frame = 0;
-    first_picture = end_picture = 0;
+    first_picture = end_picture = end_released = 0;
     return &decoder;
 }
 
@@ -77,6 +81,46 @@ is_lost(int picture, const char* kind)
            (getenv("STUB_LOSE") && picture == setting("STUB_LOSE"));
 }
 
+static const char*
+kind_of(const uint8_t* bytes, unsigned int length)
+{
+    if (length <= 4 || memcmp(bytes, "\0\0\0\1", 4)) { return "other"; }
+    switch (bytes[4] & 0x1f) {
+    case 7: return "key";
+    case 8: return "set";
+    default: return "delta";
+    }
+}
+
+// Adds the picture of each message in the data.
+static void
+take(const uint8_t* bytes, unsigned int length)
+{
+    static int more;
+    while (length > 0) {
+        unsigned int end = 1;
+        while (end < length &&
+               (length - end < 4 || memcmp(bytes + end, "\0\0\0\1", 4))) {
+            end++;
+        }
+        const char* kind = kind_of(bytes, end);
+        if (!strcmp(kind, "key")) { end_released = end_picture; }
+        if (!strcmp(kind, "key") || !strcmp(kind, "delta")) {
+            int picture = bytes[end - 2];
+            if (!is_lost(picture, kind)) {
+                pictures[end_picture++ % MAX_PICTURES] = picture;
+            }
+            if (getenv("STUB_HOLD_MORE_FROM") &&
+                picture == setting("STUB_HOLD_MORE_FROM")) {
+                more = 1;
+            }
+        }
+        bytes += end;
+        length -= end;
+    }
+    held = setting("STUB_HOLD") + more;
+}
+
 // Consumes the data, except for a last byte 0xEE.
 int
 vsl_decode_frame(void*         dec,
@@ -87,10 +131,7 @@ vsl_decode_frame(void*         dec,
 {
     (void) dec;
     const uint8_t* bytes = data;
-    const char*    kind  = "other";
-    if (length > 4 && !memcmp(bytes, "\0\0\0\1", 4)) {
-        kind = (bytes[4] & 0x1f) == 7 ? "key" : "delta";
-    }
+    const char*    kind  = kind_of(bytes, length);
     *used  = 0;
     *frame = NULL;
     calls++;
@@ -104,18 +145,19 @@ vsl_decode_frame(void*         dec,
     write_log("decode", kind, length);
     if (!strcmp(kind, "key")) { has_key_frame = 1; }
     if (!has_key_frame) { usleep(100 * 1000); }
+    int ready_first = setting("STUB_READY_FIRST");
+    if (ready_first && first_picture < end_released) {
+        *frame = &pictures[first_picture++ % MAX_PICTURES];
+        return 4;
+    }
     *used = bytes[length - 1] == 0xEE ? length - 1 : length;
 
     if (created == 1 && setting("STUB_SILENT")) { return 0; }
-    if (strcmp(kind, "other") && !is_lost(bytes[length - 2], kind)) {
-        pictures[end_picture++ % MAX_PICTURES] = bytes[length - 2];
+    take(bytes, length);
+    if (end_picture - first_picture <= held &&
+        !(ready_first && first_picture < end_released)) {
+        return 0;
     }
-    static int more;
-    if (getenv("STUB_HOLD_MORE_FROM") && strcmp(kind, "other") &&
-        bytes[length - 2] == setting("STUB_HOLD_MORE_FROM")) {
-        more = 1;
-    }
-    if (end_picture - first_picture <= setting("STUB_HOLD") + more) { return 0; }
     *frame = &pictures[first_picture++ % MAX_PICTURES];
     return 4;
 }

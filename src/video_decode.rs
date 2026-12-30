@@ -101,10 +101,23 @@ impl VideoDecoder {
     /// or after a failure.
     ///
     /// The stamp is that of the message as many pictures back as the decoder
-    /// held when it held the fewest. It is late by the pictures that the decoder
-    /// holds beyond that, and for a picture that was in the decoder when it lost
-    /// others, by the lost ones. It is early by the pictures that were lost
-    /// before the decoder returned the first one.
+    /// held when it held the fewest, not counting pictures of an earlier pass.
+    /// It is the picture's own stamp, except that:
+    ///
+    /// - For a picture that was in the decoder when it lost others, it is late
+    ///   by the lost ones.
+    /// - Once the decoder holds more pictures than before, it is late by the
+    ///   extra ones.
+    /// - Once the decoder holds fewer pictures after it lost some, it is early
+    ///   by the difference, up to the number lost.
+    /// - When pictures were lost before the decoder returned its first one, it
+    ///   is early by as many, and by the messages that were ignored in between.
+    ///   It is never from more pictures back than the decoder can hold.
+    /// - After a message with several pictures, which counts as one, it is late
+    ///   by the others.
+    ///
+    /// All but the first last for as long as the decoder is used, which can be
+    /// the whole run.
     ///
     /// The returned `Frame` borrows a slot from the VPU pool — keep it alive
     /// across the publish call(s) so the receiver can still open its fd.
@@ -289,10 +302,12 @@ impl Pictures {
         self.sent = self.sent.saturating_sub(1);
         let is_old = self.old > 0;
         self.old = self.old.saturating_sub(1);
+        if is_old {
+            return None;
+        }
         self.lag = self.lag.min(self.waiting());
         let newest = self.stamps.len().checked_sub(1)?;
-        let stamp = self.stamps[newest.saturating_sub(self.lag)];
-        (!is_old).then_some(stamp)
+        Some(self.stamps[newest.saturating_sub(self.lag)])
     }
 
     fn drop_unsent(&mut self) {
@@ -489,6 +504,47 @@ mod tests {
         pictures.add(at(3));
         pictures.send();
         assert_eq!(pictures.returned(), Some(at(3)));
+    }
+
+    #[test]
+    fn pictures_of_an_earlier_pass_do_not_change_later_stamps() {
+        let mut pictures = Pictures::new(12);
+        for i in 0..3 {
+            pictures.add(at(i));
+            pictures.send();
+        }
+        assert_eq!(pictures.returned(), Some(at(0)));
+        pictures.add(at(3));
+        assert_eq!(pictures.returned(), Some(at(1)));
+
+        pictures.start_pass();
+        pictures.add(at(4));
+        pictures.send();
+        assert_eq!(pictures.returned(), None);
+        assert_eq!(pictures.waiting(), 1);
+        pictures.add(at(5));
+        pictures.send();
+        for i in 6..9 {
+            pictures.add(at(i));
+            pictures.send();
+            assert_eq!(pictures.returned(), Some(at(i - 2)));
+        }
+    }
+
+    #[test]
+    fn stamps_are_kept_for_as_many_pictures_as_the_decoder_holds() {
+        let mut pictures = Pictures::new(12);
+        for i in 0..13 {
+            pictures.add(at(i));
+            pictures.send();
+        }
+        assert_eq!(pictures.returned(), Some(at(0)));
+        for i in 13..100 {
+            pictures.add(at(i));
+            pictures.send();
+            assert_eq!(pictures.returned(), Some(at(i - 12)));
+        }
+        assert_eq!(pictures.stamps.len(), 13);
     }
 
     #[test]

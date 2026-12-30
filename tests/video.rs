@@ -35,9 +35,31 @@ const LEFTOVER: &str = "decode other 1";
 const VIDEO: &[u8] =
     b"builtin_interfaces/Time timestamp\nstring frame_id\nuint8[] data\nstring format\n";
 
+/// What a message with video holds.
+#[derive(Clone, Copy, PartialEq)]
+enum Content {
+    KeyFrame,
+    Frame,
+    ParameterSet,
+}
+
+fn key_frame_every_second(index: u64) -> Content {
+    match index % 30 == FIRST_KEY_FRAME {
+        true => Content::KeyFrame,
+        false => Content::Frame,
+    }
+}
+
+fn recording(format: &str, key_frames: bool) -> Vec<u8> {
+    match key_frames {
+        true => recording_of(format, key_frame_every_second),
+        false => recording_of(format, |_| Content::Frame),
+    }
+}
+
 /// Two seconds of `/imu` at 100 Hz and `/camera/h264` at 30 Hz. The seconds in
 /// the stamp of a video frame are its index.
-fn recording(format: &str, key_frames: bool) -> Vec<u8> {
+fn recording_of(format: &str, content: impl Fn(u64) -> Content) -> Vec<u8> {
     let mut writer = Writer::new(Cursor::new(Vec::new())).unwrap();
     let schema = writer
         .add_schema("foxglove_msgs/msg/CompressedVideo", "ros2msg", VIDEO)
@@ -57,9 +79,10 @@ fn recording(format: &str, key_frames: bool) -> Vec<u8> {
             true => 0xEE,
             false => 0x55,
         };
-        let mut nals = match key_frames && i % 30 == FIRST_KEY_FRAME {
-            true => vec![0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x65],
-            false => vec![0, 0, 0, 1, 0x41],
+        let mut nals = match content(i) {
+            Content::KeyFrame => vec![0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x65],
+            Content::Frame => vec![0, 0, 0, 1, 0x41],
+            Content::ParameterSet => vec![0, 0, 0, 1, 0x68],
         };
         nals.extend([0x80, i as u8, last]);
         let mut data = Vec::new();
@@ -310,6 +333,36 @@ fn lost_pictures_do_not_shift_the_stamps_of_later_ones() {
             assert_eq!(*stamp, index + late, "{name}");
         }
     }
+}
+
+#[test]
+fn pictures_keep_their_stamps_when_a_loop_ends_near_a_key_frame() {
+    for last_key_frame in FRAMES - 3..FRAMES {
+        let video = recording_of("h264", |i| match i == last_key_frame {
+            true => Content::KeyFrame,
+            false => key_frame_every_second(i),
+        });
+        let mut program = Program::new(&format!("ends_{last_key_frame}"), &video);
+        program
+            .command
+            .envs([("STUB_HOLD", "2"), ("STUB_READY_FIRST", "1")]);
+        let received = program.run_loops(3);
+        assert_eq!(received.pictures, vec![pictures(2); 3], "{last_key_frame}");
+    }
+}
+
+#[test]
+fn a_message_without_a_picture_does_not_shift_the_stamps() {
+    let video = recording_of("h264", |i| match i {
+        20 => Content::ParameterSet,
+        _ => key_frame_every_second(i),
+    });
+    let mut program = Program::new("parameter_set", &video);
+    program.command.env("STUB_HOLD", "2");
+    let received = program.run_loops(2);
+    let mut kept = pictures(2);
+    kept.retain(|(index, _)| *index != 20);
+    assert_eq!(received.pictures, vec![kept; 2]);
 }
 
 #[test]
