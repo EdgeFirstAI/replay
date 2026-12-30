@@ -199,6 +199,7 @@ These topics are not published by default, even when `--topics` matches them:
 | `planner/goal` | Goal the planner holds, which the controller pairs with the path it drives |
 | `robot/cmd_vel` | Velocity command for a robot bridge with prefixed topics |
 | `robot/safety_stop` | Safety stop for a robot bridge with prefixed topics |
+| `robot/estop` | Emergency stop for a robot bridge with prefixed topics |
 
 `--allow-command-topics` publishes the ones it names, and logs a warning. It takes exact names only:
 

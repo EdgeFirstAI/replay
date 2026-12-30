@@ -19,6 +19,7 @@
     "safety_stop": ["controller"],
     "robot/cmd_vel": ["controller"],
     "robot/safety_stop": ["controller"],
+    "robot/estop": [],
     "estop": [],
     "follow/enable": [],
     "follow/cmd": [],

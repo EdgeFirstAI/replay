@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use zenoh::key_expr::OwnedKeyExpr;
 
 /// Topics that command the robot, by their exact names.
-pub const COMMAND_TOPICS: [&str; 12] = [
+pub const COMMAND_TOPICS: [&str; 13] = [
     "cmd_vel",
     "safety_stop",
     "estop",
@@ -20,6 +20,7 @@ pub const COMMAND_TOPICS: [&str; 12] = [
     "planner/goal",
     "robot/cmd_vel",
     "robot/safety_stop",
+    "robot/estop",
 ];
 
 /// Topic the recorder writes clock steps to.

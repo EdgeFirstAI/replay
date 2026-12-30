@@ -63,6 +63,7 @@ IGNORE_TOPICS=""
 #   planner/goal
 #   robot/cmd_vel
 #   robot/safety_stop
+#   robot/estop
 # Example: ALLOW_COMMAND_TOPICS="planner/goal_pose"
 ALLOW_COMMAND_TOPICS=""
 

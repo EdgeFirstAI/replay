@@ -107,7 +107,7 @@ pub struct Args {
     /// They are held back unless named here: cmd_vel, safety_stop, estop,
     /// controller/stop, controller/mode, controller/cmd, follow/enable,
     /// follow/cmd, planner/goal_pose, planner/goal, robot/cmd_vel,
-    /// robot/safety_stop.
+    /// robot/safety_stop, robot/estop.
     ///
     /// The names are matched exactly. Commands recorded from a robot whose
     /// command topics have other names are published: check the topics of the
