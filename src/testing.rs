@@ -239,13 +239,20 @@ impl Loopback {
             }
             zenoh::open(config).wait()
         };
-        let listen = |_| {
+        let listen = || {
             let address = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr());
             let endpoint = format!("[\"tcp/{}\"]", address.unwrap());
             let session = open(&[("listen/endpoints", &endpoint), ("namespace", "\"unit\"")]);
-            Some((endpoint, session.ok()?))
+            session.map(|session| (endpoint, session))
         };
-        let (endpoint, replay) = (0..10).find_map(listen).expect("a free port");
+        let mut opened = listen();
+        for _ in 1..10 {
+            if opened.is_ok() {
+                break;
+            }
+            opened = listen();
+        }
+        let (endpoint, replay) = opened.unwrap();
         let observer =
             open(&[("listen/endpoints", "[]"), ("connect/endpoints", &endpoint)]).unwrap();
         Self { replay, observer }

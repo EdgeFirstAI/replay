@@ -203,7 +203,7 @@ struct Received {
 impl Program {
     /// Replays `loops` times with `--restamp`.
     fn run_loops(&mut self, loops: usize) -> Received {
-        let listen = |_| {
+        let listen = || {
             let address = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr());
             let endpoint = format!("tcp/{}", address.unwrap());
             let mut config = Config::default();
@@ -214,9 +214,17 @@ impl Program {
             ] {
                 config.insert_json5(key, value).unwrap();
             }
-            Some((endpoint, zenoh::open(config).wait().ok()?))
+            let session = zenoh::open(config).wait();
+            session.map(|session| (endpoint, session))
         };
-        let (endpoint, session) = (0..10).find_map(listen).expect("a free port");
+        let mut opened = listen();
+        for _ in 1..10 {
+            if opened.is_ok() {
+                break;
+            }
+            opened = listen();
+        }
+        let (endpoint, session) = opened.unwrap();
         let subscriber = session.declare_subscriber("**").wait().unwrap();
 
         let log = self.dir.join("log");
