@@ -75,13 +75,20 @@ open64(const char* path, int flags, ...)
     va_end(args);
 
     int (*next)(const char*, int, ...) = dlsym(RTLD_NEXT, "open64");
-    int number;
+    const char* devices = getenv("STUB_DEVICES");
+    int         number;
     if (sscanf(path, "/dev/video%d", &number) != 1) {
         return next(path, flags, mode);
     }
-    int fd         = next("/dev/null", flags, mode);
-    device_of[fd]  = getenv("STUB_DEVICES")[number];
-    number_of[fd]  = number;
+    if (!devices || number < 0 || number >= (int) strlen(devices)) {
+        errno = ENOENT;
+        return -1;
+    }
+    int fd = next("/dev/null", flags, mode);
+    if (fd >= 0 && fd < MAX_FD) {
+        device_of[fd] = devices[number];
+        number_of[fd] = number;
+    }
     return fd;
 }
 

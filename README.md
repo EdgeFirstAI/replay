@@ -121,14 +121,15 @@ These options can also be set through environment variables. [replay.default](re
 - `RUST_LOG` - Log level
 - `TRACY` - Enable Tracy profiler
 - `VSL_V4L2_DECODER_DEV` - V4L2 device that decodes H.264, for example `/dev/video1`. Found automatically when not set
+- `VSL_CODEC_BACKEND` - Set to `hantro` to decode H.264 with the Hantro library instead of a V4L2 device
 
 ### Video decoding
 
-When the replayed topics include H.264 video, replay publishes the decoded pictures on `--dma-topic` as well as the recorded video. The decoder is opened before the first loop starts and is used for the whole run. When it cannot be opened, or fails during a loop, replay logs an error, publishes everything except the pictures for the rest of that loop, and opens a new one before the next loop starts.
+When the replayed topics include H.264 video, replay publishes the decoded pictures on `--dma-topic` as well as the recorded video. The decoder is opened before the first loop starts and is used for the whole run. When it cannot be opened, fails, or keeps more pictures than it has room for, replay logs an error, publishes everything except the pictures for the rest of that loop, and opens a new one before the next loop starts. Every attempt uses the device chosen when replay started, and no other decoder.
 
-Replay uses the device named by `VSL_V4L2_DECODER_DEV`. Without it, replay looks through `/dev/video*` for a memory-to-memory device that accepts H.264. It only reads the capabilities of each device, and the formats of memory-to-memory devices. While a device reports that it is not ready, the search is repeated for up to two seconds. When there is no such device, replay uses the Hantro library. The choice is made once, when replay starts: restart replay when the device appears later.
+Replay uses the device named by `VSL_V4L2_DECODER_DEV`. Without it, replay looks through `/dev/video*` for a memory-to-memory device that accepts H.264. It only reads the capabilities of each device, and the formats of memory-to-memory devices. Devices that report that they are not ready are tried again for up to two seconds. When there is no such device, replay uses the Hantro library. The choice is made once, when replay starts: restart replay when the device appears later.
 
-A recording often starts between two key frames. Each loop publishes the recorded video in full, and the pictures from the first key frame on.
+A recording often starts between two key frames. Each loop publishes the recorded video in full, and the pictures from the first key frame on. Pictures still in the decoder when a loop ends are dropped. When damaged video makes the decoder lose pictures, the same number is missing at the start of each later loop, at most 12 with a V4L2 device and 19 with the Hantro library, until the decoder is replaced.
 
 The video must be an Annex B stream, where each NAL unit follows a start code. A key frame is recognised by an IDR slice or a sequence parameter set. Streams with length-prefixed NAL units, and streams that are only refreshed gradually without either of these, are published without pictures, and a warning is logged at the end of each loop.
 

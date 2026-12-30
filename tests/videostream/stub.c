@@ -7,7 +7,10 @@
 //
 // STUB_CREATE_FAILS: number of times that no decoder can be created
 // STUB_FAIL_AT:      decode call from which the first decoder fails
+// STUB_FAIL_MS:      time that each of these failed calls takes
 // STUB_HOLD:         number of pictures that stay in the decoder
+// STUB_LOSE:         picture that is never returned
+// STUB_SILENT:       the first decoder returns no pictures
 //
 // The width of a picture is the byte before the last one of its data.
 
@@ -78,6 +81,7 @@ vsl_decode_frame(void*         dec,
     if (created == 1 && setting("STUB_FAIL_AT") &&
         calls >= setting("STUB_FAIL_AT")) {
         write_log("error", kind, length);
+        usleep(setting("STUB_FAIL_MS") * 1000);
         return 1;
     }
 
@@ -86,7 +90,9 @@ vsl_decode_frame(void*         dec,
     if (!has_key_frame) { usleep(100 * 1000); }
     *used = bytes[length - 1] == 0xEE ? length - 1 : length;
 
-    if (strcmp(kind, "other")) {
+    if (created == 1 && setting("STUB_SILENT")) { return 0; }
+    if (strcmp(kind, "other") &&
+        !(getenv("STUB_LOSE") && bytes[length - 2] == setting("STUB_LOSE"))) {
         pictures[end_picture++ % MAX_PICTURES] = bytes[length - 2];
     }
     if (end_picture - first_picture <= setting("STUB_HOLD")) { return 0; }

@@ -161,6 +161,8 @@ impl Drop for Running {
 struct Received {
     /// Age of the oldest `/imu` message of each loop.
     ages: Vec<Duration>,
+    /// Longest time by which an `/imu` stamp is in the future.
+    ahead: Duration,
     /// Number of `/camera/h264` messages.
     frames: u64,
     /// Index and stamp of the decoded pictures of each loop.
@@ -194,6 +196,7 @@ impl Program {
         let running = Running(self.command.spawn().unwrap());
         let mut received = Received {
             ages: vec![Duration::ZERO; loops],
+            ahead: Duration::ZERO,
             frames: 0,
             pictures: vec![vec![]; loops],
             log: String::new(),
@@ -214,8 +217,7 @@ impl Program {
             } else {
                 let sent = sample.timestamp().unwrap().get_time().to_system_time();
                 let age = SystemTime::now().duration_since(sent).unwrap_or_else(|e| {
-                    let ahead = e.duration();
-                    assert!(ahead < Duration::from_millis(20), "{ahead:?} ahead");
+                    received.ahead = received.ahead.max(e.duration());
                     Duration::ZERO
                 });
                 received.ages[current] = received.ages[current].max(age);
@@ -244,6 +246,7 @@ fn messages_are_on_time_in_every_loop_while_video_is_decoded() {
     let mut program = Program::new("loops", &recording("h264", true));
     let received = program.run_loops(LOOPS);
     assert!(received.ages.iter().all(|age| *age < ON_TIME));
+    assert!(received.ahead < Duration::from_millis(20));
     assert_eq!(received.frames, LOOPS as u64 * FRAMES);
     assert_eq!(received.pictures, vec![pictures(0); LOOPS]);
 
@@ -276,7 +279,7 @@ fn a_decoder_that_fails_is_replaced_before_the_next_loop() {
     assert_eq!(received.frames, 3 * FRAMES);
     assert_eq!(received.pictures[0], pictures(0)[..10]);
     assert_eq!(received.pictures[1..], [pictures(0), pictures(0)]);
-    assert_eq!(program.calls("create"), ["create /dev/video2 0"; 2]);
+    assert_eq!(program.calls("create"), ["create /dev/video2 2"; 2]);
     assert_eq!(program.calls("release").len(), 1);
 }
 
@@ -287,9 +290,53 @@ fn a_decoder_that_could_not_be_opened_is_tried_again_in_the_next_loop() {
     let received = program.run_loops(2);
     assert!(received.ages.iter().all(|age| *age < ON_TIME));
     assert_eq!(received.pictures, [vec![], pictures(0)]);
-    assert_eq!(program.calls("create"), ["create /dev/video2 0"; 2]);
+    assert_eq!(program.calls("create"), ["create /dev/video2 2"; 2]);
     let errors = received.log.matches("Could not open video decoder");
     assert_eq!(errors.count(), 1);
+}
+
+#[test]
+fn a_decoder_whose_calls_block_delays_one_loop_by_a_second() {
+    let mut program = Program::new("blocked", &recording("h264", true));
+    program
+        .command
+        .envs([("STUB_FAIL_AT", "11"), ("STUB_FAIL_MS", "100")]);
+    let received = program.run_loops(2);
+    assert!(received.ages[0] < Duration::from_millis(1600));
+    assert!(received.ages[1] < ON_TIME);
+    assert_eq!(received.pictures[1], pictures(0));
+}
+
+#[test]
+fn a_decoder_that_returns_nothing_is_replaced_before_the_next_loop() {
+    let mut program = Program::new("silent", &recording("h264", true));
+    program.command.env("STUB_SILENT", "1");
+    let received = program.run_loops(3);
+    assert_eq!(received.frames, 3 * FRAMES);
+    assert_eq!(received.pictures, [vec![], pictures(0), pictures(0)]);
+    assert_eq!(program.calls("create").len(), 2);
+    let first_decoder = fs::read_to_string(program.dir.join("calls")).unwrap();
+    let first_decoder = first_decoder.split("release").next().unwrap();
+    assert_eq!(first_decoder.matches("decode").count(), HELD as usize + 1);
+    assert_eq!(received.log.matches("did not come out").count(), 1);
+}
+
+/// Most pictures that the V4L2 decoder of the library holds.
+const HELD: u64 = 12;
+
+#[test]
+fn a_decoder_that_loses_pictures_is_replaced_when_it_should_hold_too_many() {
+    const LOST: u64 = 20;
+    let mut program = Program::new("lossy", &recording("h264", true));
+    program.command.env("STUB_LOSE", LOST.to_string());
+    program.command.args(["--replay-speed", "4"]);
+    let received = program.run_loops(HELD as usize + 3);
+    let mut kept = pictures(0);
+    kept.retain(|(index, _)| *index != LOST);
+    let mut expected: Vec<_> = (0..HELD as usize).map(|n| kept[n..].to_vec()).collect();
+    expected.extend([vec![], kept.clone(), kept[1..].to_vec()]);
+    assert_eq!(received.pictures, expected);
+    assert_eq!(program.calls("create").len(), 2);
 }
 
 const ONCE: [&str; 3] = ["--one-shot", "--replay-speed", "20"];
@@ -309,7 +356,7 @@ fn a_named_decoder_device_is_used() {
     let mut program = Program::new("named", &recording("h264", true));
     program.command.env(DEVICE, "/dev/video77");
     program.run(&ONCE);
-    assert_eq!(program.calls("create"), ["create /dev/video77 0"]);
+    assert_eq!(program.calls("create"), ["create /dev/video77 2"]);
     assert_eq!(program.calls("release").len(), 1);
     assert!(program.calls("device").is_empty());
 }
@@ -322,7 +369,7 @@ fn the_library_is_given_the_decoder_that_was_found() {
             program.command.env(DEVICE, device);
         }
         program.run(&ONCE);
-        assert_eq!(program.calls("create"), ["create /dev/video2 0"]);
+        assert_eq!(program.calls("create"), ["create /dev/video2 2"]);
         let requests = [
             "device 0 QUERYCAP",
             "device 1 QUERYCAP",
@@ -333,6 +380,15 @@ fn the_library_is_given_the_decoder_that_was_found() {
         ];
         assert_eq!(program.calls("device"), requests);
     }
+}
+
+#[test]
+fn the_hantro_library_is_used_when_the_environment_names_it() {
+    let mut program = Program::new("hantro", &recording("h264", true));
+    program.command.env("VSL_CODEC_BACKEND", "Hantro");
+    program.run(&ONCE);
+    assert_eq!(program.calls("create"), ["create - 1"]);
+    assert!(program.calls("device").is_empty());
 }
 
 #[test]

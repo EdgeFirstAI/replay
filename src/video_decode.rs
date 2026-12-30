@@ -15,7 +15,7 @@
 use edgefirst_codec::{peek_info, DecodeOptions, ImageDecoder, ImageLoad};
 use edgefirst_hal::image::ImageProcessor;
 use edgefirst_hal::tensor::{DType, PixelFormat, TensorDyn};
-use log::{info, trace, warn};
+use log::{error, info, trace, warn};
 use std::{
     error::Error,
     thread::sleep,
@@ -48,7 +48,7 @@ impl VideoDecoder {
             ignored: 0,
             needs_key_frame: true,
             has_failed: false,
-            pictures: Pictures::default(),
+            pictures: Pictures::new(most_held(backend)),
             visible_logged: false,
             frame_count: 0,
         })
@@ -57,7 +57,7 @@ impl VideoDecoder {
     /// Drops input that was not decoded and pictures that were not returned,
     /// and ignores messages until the next one with a key frame.
     pub fn start_pass(&mut self) {
-        self.pictures.start_pass(count_pictures(&self.last_data));
+        self.pictures.start_pass();
         self.last_data.clear();
         self.ignored = 0;
         self.needs_key_frame = true;
@@ -99,21 +99,36 @@ impl VideoDecoder {
     /// # Errors
     ///
     /// When the decoder still fails after the last attempt. It is not used
-    /// again.
+    /// again, and neither is one that holds more pictures than it can.
     pub fn decode_h264_msg(&mut self, data: &[u8]) -> Result<Option<Frame>, Box<dyn Error>> {
+        if self.has_failed {
+            return Ok(None);
+        }
+        let frame = self.decode(data)?;
+        if self.pictures.too_many() {
+            error!(
+                "{} pictures did not come out of the video decoder, H.264 is published \
+                 without pictures for the rest of this loop",
+                self.pictures.waiting()
+            );
+            self.has_failed = true;
+        }
+        Ok(frame)
+    }
+
+    fn decode(&mut self, data: &[u8]) -> Result<Option<Frame>, Box<dyn Error>> {
         const MAX_RETRIES: usize = 20;
         const MAX_RETRY_TIME: Duration = Duration::from_secs(1);
         const RETRY_SLEEP: Duration = Duration::from_millis(5);
 
-        if self.has_failed {
-            return Ok(None);
-        }
         if self.needs_key_frame && !starts_decoding(data) {
             self.ignored += 1;
             return Ok(None);
         }
         self.needs_key_frame = false;
-        self.pictures.sent(count_pictures(data));
+        if has_picture(data) {
+            self.pictures.add();
+        }
         self.last_data.extend_from_slice(data);
         let mut consumed = 0;
         let mut retries = 0;
@@ -124,6 +139,9 @@ impl VideoDecoder {
             match self.decoder.decode_frame(slice) {
                 Ok((ret, used, frame)) => {
                     consumed += used;
+                    if used > 0 {
+                        self.pictures.send();
+                    }
                     retries = 0;
                     progress = Instant::now();
                     trace!(
@@ -168,34 +186,67 @@ impl VideoDecoder {
     }
 }
 
-/// Pictures that were sent to the decoder and not returned by it.
-#[derive(Default)]
+/// Most pictures that the decoder of libvideostream holds.
+fn most_held(backend: CodecBackend) -> usize {
+    const V4L2_INPUT_BUFFERS: usize = 4;
+    const V4L2_PICTURE_BUFFERS: usize = 8;
+    /// Reference pictures of H.264, the current picture and two more.
+    const HANTRO_PICTURE_BUFFERS: usize = 16 + 1 + 2;
+    match backend {
+        CodecBackend::Hantro => HANTRO_PICTURE_BUFFERS,
+        _ => V4L2_INPUT_BUFFERS + V4L2_PICTURE_BUFFERS,
+    }
+}
+
+/// Counts the pictures that the decoder has not returned.
 struct Pictures {
-    waiting: usize,
+    most_held: usize,
+    /// Pictures in data that the decoder has not taken.
+    unsent: usize,
+    sent: usize,
     /// How many of the next pictures belong to an earlier pass.
     old: usize,
 }
 
 impl Pictures {
-    /// Most pictures of an earlier pass that are dropped.
-    const MAX_OLD: usize = 20;
+    fn new(most_held: usize) -> Self {
+        Self {
+            most_held,
+            unsent: 0,
+            sent: 0,
+            old: 0,
+        }
+    }
 
-    fn sent(&mut self, count: usize) {
-        self.waiting += count;
+    fn add(&mut self) {
+        self.unsent += 1;
+    }
+
+    /// Counts the added pictures as taken by the decoder.
+    fn send(&mut self) {
+        self.sent += self.unsent;
+        self.unsent = 0;
     }
 
     /// Counts a returned picture. Returns whether it belongs to this pass.
     fn returned(&mut self) -> bool {
-        self.waiting = self.waiting.saturating_sub(1);
+        self.sent = self.sent.saturating_sub(1);
         let is_old = self.old > 0;
         self.old = self.old.saturating_sub(1);
         !is_old
     }
 
-    /// Starts a pass, when `dropped` pictures did not reach the decoder.
-    fn start_pass(&mut self, dropped: usize) {
-        self.waiting = self.waiting.saturating_sub(dropped).min(Self::MAX_OLD);
-        self.old = self.waiting;
+    fn waiting(&self) -> usize {
+        self.unsent + self.sent
+    }
+
+    fn too_many(&self) -> bool {
+        self.waiting() > self.most_held
+    }
+
+    fn start_pass(&mut self) {
+        self.unsent = 0;
+        self.old = self.sent;
     }
 }
 
@@ -203,26 +254,21 @@ const NAL_SLICE: u8 = 1;
 const NAL_IDR_SLICE: u8 = 5;
 const NAL_SEQUENCE_PARAMETER_SET: u8 = 7;
 
-/// Type and first payload byte of each NAL unit in Annex B `data`.
-fn nal_units(data: &[u8]) -> impl Iterator<Item = (u8, Option<u8>)> + '_ {
+/// Type of each NAL unit in Annex B `data`.
+fn nal_units(data: &[u8]) -> impl Iterator<Item = u8> + '_ {
     data.windows(4)
-        .enumerate()
-        .filter(|(_, w)| w.starts_with(&[0, 0, 1]))
-        .map(|(at, w)| (w[3] & 0x1f, data.get(at + 4).copied()))
+        .filter(|w| w.starts_with(&[0, 0, 1]))
+        .map(|w| w[3] & 0x1f)
 }
 
 /// Whether Annex B `data` holds a sequence parameter set or an IDR slice.
 fn starts_decoding(data: &[u8]) -> bool {
-    nal_units(data).any(|(kind, _)| matches!(kind, NAL_IDR_SLICE | NAL_SEQUENCE_PARAMETER_SET))
+    nal_units(data).any(|kind| matches!(kind, NAL_IDR_SLICE | NAL_SEQUENCE_PARAMETER_SET))
 }
 
-/// Number of pictures that start in Annex B `data`.
-fn count_pictures(data: &[u8]) -> usize {
-    // The first bit of a slice is set when the slice starts at macroblock 0.
-    nal_units(data)
-        .filter(|(kind, _)| matches!(*kind, NAL_SLICE | NAL_IDR_SLICE))
-        .filter(|(_, first)| first.is_some_and(|b| b & 0x80 != 0))
-        .count()
+/// Whether Annex B `data` holds a slice of a picture.
+fn has_picture(data: &[u8]) -> bool {
+    nal_units(data).any(|kind| matches!(kind, NAL_SLICE | NAL_IDR_SLICE))
 }
 
 /// Hal-backed JPEG stream: decodes JPEGs directly into a ring of NV12
@@ -276,7 +322,7 @@ impl JpegStream {
 
 #[cfg(test)]
 mod tests {
-    use super::{count_pictures, starts_decoding, Pictures};
+    use super::{has_picture, starts_decoding, Pictures};
 
     #[test]
     fn decoding_starts_at_a_parameter_set_or_an_idr_slice() {
@@ -295,36 +341,35 @@ mod tests {
     }
 
     #[test]
-    fn pictures_are_counted_by_their_first_slice() {
+    fn a_message_with_a_slice_has_a_picture() {
         for (data, expected) in [
-            (&[0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x65, 0x88][..], 1),
-            (&[0, 0, 1, 0x41, 0x9a, 0, 0, 1, 0x41, 0x02], 1),
-            (&[0, 0, 1, 0x41, 0x9a, 0, 0, 1, 0x41, 0x9a], 2),
-            (&[0, 0, 1, 0x67, 0x80, 0, 0, 1, 0x68, 0x80], 0),
-            (&[0, 0, 1, 0x65], 0),
+            (&[0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x65, 0x88][..], true),
+            (&[0, 0, 1, 0x41, 0x9a, 0, 0, 1, 0x41, 0x9a], true),
+            (&[0, 0, 1, 0x67, 0x80, 0, 0, 1, 0x68, 0x80], false),
+            (&[], false),
         ] {
-            assert_eq!(count_pictures(data), expected, "{data:?}");
+            assert_eq!(has_picture(data), expected, "{data:?}");
         }
     }
 
     #[test]
     fn pictures_of_an_earlier_pass_are_recognised() {
-        let mut pictures = Pictures::default();
-        pictures.sent(5);
+        let mut pictures = Pictures::new(4);
+        for _ in 0..4 {
+            pictures.add();
+            pictures.send();
+        }
         assert!(pictures.returned());
-        pictures.start_pass(1);
-        pictures.sent(4);
+        pictures.add();
+        assert!(!pictures.too_many());
+        pictures.start_pass();
+        for _ in 0..2 {
+            pictures.add();
+            pictures.send();
+        }
+        assert!(pictures.too_many());
         let current: Vec<_> = (0..5).map(|_| pictures.returned()).collect();
         assert_eq!(current, [false, false, false, true, true]);
-    }
-
-    #[test]
-    fn pictures_that_the_decoder_lost_delay_a_pass_by_a_limited_number() {
-        let mut pictures = Pictures::default();
-        pictures.sent(1000);
-        pictures.start_pass(0);
-        pictures.sent(100);
-        let dropped = (0..100).filter(|_| !pictures.returned()).count();
-        assert_eq!(dropped, Pictures::MAX_OLD);
+        assert_eq!(pictures.waiting(), 0);
     }
 }

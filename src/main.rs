@@ -43,7 +43,6 @@ use std::{
     collections::HashSet,
     env,
     error::Error,
-    ffi::OsString,
     fs,
     path::Path,
     process,
@@ -60,7 +59,7 @@ use tracing::{info_span, instrument};
 use tracing_subscriber::{layer::SubscriberExt as _, reload, Layer as _, Registry};
 use tracy_client::{frame_mark, secondary_frame_mark};
 use video_decode::{JpegStream, VideoDecoder};
-use video_device::{DecoderDevice, Devices, SystemDevices};
+use video_device::{DecoderDevice, SystemDevices};
 use videostream::{decoder::CodecBackend, frame::Frame};
 use zenoh::{bytes::Encoding, key_expr::OwnedKeyExpr, time::TimestampId, Session, Wait};
 
@@ -69,6 +68,8 @@ const SCHEMA_CAMERA_FRAME: &str = "edgefirst_msgs/msg/CameraFrame";
 const SCHEMA_COMPRESSED_VIDEO: &str = "foxglove_msgs/msg/CompressedVideo";
 /// Environment variable with the V4L2 device that libvideostream decodes with.
 const DECODER_DEVICE: &str = "VSL_V4L2_DECODER_DEV";
+/// Environment variable with the backend of libvideostream.
+const CODEC_BACKEND: &str = "VSL_CODEC_BACKEND";
 /// HAL tensor-ABI codes carried (not interpreted) by schemas 4.0, taken
 /// from the HAL vocabulary rather than written out.
 const TENSOR_STORAGE_KIND_DMA_BUF: u32 = TensorMemory::DmaBuf.code();
@@ -298,8 +299,11 @@ fn main() {
 
     let selection = select_topics(&args, topics, host.as_deref());
 
-    let named = env::var_os(DECODER_DEVICE);
-    let device = decoder_device(&mapped, summary.as_ref(), &selection, named, &SystemDevices);
+    let has_h264 = has_h264(&mapped, summary.as_ref(), &selection);
+    let device = has_h264.then(|| {
+        let backend = env::var_os(CODEC_BACKEND);
+        DecoderDevice::choose(backend, env::var_os(DECODER_DEVICE), &SystemDevices)
+    });
     // SAFETY: no other thread has been started.
     let backend = device.map(|device| unsafe { use_decoder_device(device) });
 
@@ -370,18 +374,6 @@ fn has_h264(data: &[u8], summary: Option<&Summary>, selection: &Selection) -> bo
     })
 }
 
-/// Chooses the device that decodes the selected topics, or returns `None` when
-/// they hold no H.264 video. `named` is the device named by the environment.
-fn decoder_device(
-    data: &[u8],
-    summary: Option<&Summary>,
-    selection: &Selection,
-    named: Option<OsString>,
-    devices: &impl Devices,
-) -> Option<DecoderDevice> {
-    has_h264(data, summary, selection).then(|| DecoderDevice::choose(named, devices))
-}
-
 /// Names a device that was found in the environment, and returns the backend
 /// to open.
 ///
@@ -391,12 +383,16 @@ unsafe fn use_decoder_device(device: DecoderDevice) -> CodecBackend {
     match device {
         DecoderDevice::Named(name) => {
             info!("Decoding H.264 with {}", name.display());
-            CodecBackend::Auto
+            CodecBackend::V4L2
         }
         DecoderDevice::Found(path) => {
             info!("Decoding H.264 with {}", path.display());
             env::set_var(DECODER_DEVICE, path);
-            CodecBackend::Auto
+            CodecBackend::V4L2
+        }
+        DecoderDevice::Hantro => {
+            info!("Decoding H.264 with the Hantro library");
+            CodecBackend::Hantro
         }
         DecoderDevice::Missing => {
             info!("No V4L2 device decodes H.264, trying the Hantro library");
@@ -917,7 +913,7 @@ fn encode_camera_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{topics::COMMAND_TOPICS, video_device::tests::Untouched};
+    use crate::topics::COMMAND_TOPICS;
 
     #[test]
     fn pixel_stride_bytes_matches_camera() {
@@ -1547,54 +1543,26 @@ mod tests {
         assert_eq!(offset_between(u64::MAX, 0), i64::MIN);
     }
 
-    /// The decoder device chosen for a recording of `/imu` and, with a video
-    /// `format`, `/camera/h264`.
-    fn device_for(
-        format: Option<&str>,
-        options: &[&str],
-        devices: &impl Devices,
-    ) -> Option<DecoderDevice> {
-        let mut recording = Recording::new();
-        recording.json("/imu", T0, "{}");
-        if let Some(format) = format {
-            recording.video("/camera/h264", T0, format);
-        }
-        let data = recording.finish();
-        let summary = Summary::read(&data).unwrap();
-        let chosen = [summary.as_ref(), None].map(|summary| {
-            let selection = select_topics(&args(options), get_topics(&data, summary), None);
-            decoder_device(&data, summary, &selection, None, devices)
-        });
-        let [with_summary, without_summary] = chosen;
-        assert_eq!(with_summary, without_summary);
-        with_summary
-    }
-
     #[test]
-    fn no_video_device_is_touched_without_selected_h264() {
-        for (format, options) in [
-            (None, &[][..]),
-            (Some("h265"), &[]),
-            (Some("h264"), &["--ignore-topics", "camera/**"]),
-            (Some("h264"), &["--topics", "imu"]),
+    fn only_selected_h264_needs_a_decoder() {
+        for (format, options, expected) in [
+            (None, &[][..], false),
+            (Some("h265"), &[], false),
+            (Some("h264"), &["--ignore-topics", "camera/**"], false),
+            (Some("h264"), &["--topics", "imu"], false),
+            (Some("h264"), &[], true),
         ] {
-            assert_eq!(device_for(format, options, &Untouched), None);
-        }
-    }
-
-    #[test]
-    fn a_device_is_chosen_for_selected_h264() {
-        struct NoDevices;
-        impl Devices for NoDevices {
-            type Node = fs::File;
-            fn paths(&self) -> Vec<std::path::PathBuf> {
-                vec![]
+            let mut recording = Recording::new();
+            recording.json("/imu", T0, "{}");
+            if let Some(format) = format {
+                recording.video("/camera/h264", T0, format);
             }
-            fn open(&self, _: &Path) -> std::io::Result<fs::File> {
-                unreachable!()
+            let data = recording.finish();
+            let summary = Summary::read(&data).unwrap();
+            for summary in [summary.as_ref(), None] {
+                let selection = select_topics(&args(options), get_topics(&data, summary), None);
+                assert_eq!(has_h264(&data, summary, &selection), expected);
             }
         }
-        let device = device_for(Some("h264"), &[], &NoDevices);
-        assert_eq!(device, Some(DecoderDevice::Missing));
     }
 }

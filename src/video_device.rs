@@ -33,9 +33,10 @@ const PIX_FMT_H264: u32 = u32::from_le_bytes(*b"H264");
 /// Most formats that are read from one device.
 const MAX_FORMATS: u32 = 64;
 
-/// Number of searches while a device is not ready, and the time between them.
-const SEARCHES: usize = 11;
-const SEARCH_INTERVAL: Duration = Duration::from_millis(200);
+/// Number of times that a device is tried while it is not ready, and the time
+/// between them.
+const TRIES: usize = 11;
+const TRY_INTERVAL: Duration = Duration::from_millis(200);
 
 /// The video devices of a system.
 pub trait Devices {
@@ -67,14 +68,23 @@ pub enum DecoderDevice {
     Named(OsString),
     /// The device that was found.
     Found(PathBuf),
+    /// The environment names the Hantro library instead of a device.
+    Hantro,
     /// No V4L2 device decodes H.264.
     Missing,
 }
 
 impl DecoderDevice {
-    /// Uses the device `named` by the environment, or searches `devices` when
-    /// it is unset or empty.
-    pub fn choose(named: Option<OsString>, devices: &impl Devices) -> Self {
+    /// Uses the `backend` and the device `named` by the environment. When they
+    /// are unset, empty or, for the backend, not `hantro`, searches `devices`.
+    pub fn choose(
+        backend: Option<OsString>,
+        named: Option<OsString>,
+        devices: &impl Devices,
+    ) -> Self {
+        if backend.is_some_and(|b| b.eq_ignore_ascii_case("hantro")) {
+            return Self::Hantro;
+        }
         if let Some(named) = named.filter(|n| !n.is_empty()) {
             return Self::Named(named);
         }
@@ -82,25 +92,27 @@ impl DecoderDevice {
     }
 }
 
-/// Finds the first device that decodes H.264. The search is repeated for up to
-/// two seconds while there is none and a device reports `ENODEV`.
+/// Finds the first device that decodes H.264. While there is none, devices that
+/// report `ENODEV` are tried again for up to two seconds.
 fn search(devices: &impl Devices) -> Option<PathBuf> {
-    for remaining in (0..SEARCHES).rev() {
-        let mut is_ready = true;
-        for path in devices.paths() {
+    let mut paths = devices.paths();
+    for remaining in (0..TRIES).rev() {
+        let mut not_ready = Vec::new();
+        for path in paths {
             match decodes_h264(devices, &path) {
                 Ok(true) => return Some(path),
                 Ok(false) => {}
                 Err(e) if remaining > 0 && e.raw_os_error() == Some(Errno::ENODEV as i32) => {
-                    is_ready = false;
+                    not_ready.push(path);
                 }
                 Err(e) => warn!("Could not query video device {}: {e}", path.display()),
             }
         }
-        if is_ready {
+        if not_ready.is_empty() {
             break;
         }
-        sleep(SEARCH_INTERVAL);
+        paths = not_ready;
+        sleep(TRY_INTERVAL);
     }
     None
 }
@@ -209,7 +221,7 @@ nix::ioctl_read!(querycap, b'V', 0, Capability);
 nix::ioctl_readwrite!(enum_fmt, b'V', 2, FormatDescription);
 
 #[cfg(test)]
-pub mod tests {
+mod tests {
     use super::*;
     use std::cell::RefCell;
 
@@ -219,7 +231,7 @@ pub mod tests {
     const HEVC: u32 = u32::from_le_bytes(*b"HEVC");
 
     /// A device list that fails the test when it is used.
-    pub struct Untouched;
+    struct Untouched;
 
     impl Devices for Untouched {
         type Node = File;
@@ -305,7 +317,7 @@ pub mod tests {
             nodes,
             opened: RefCell::default(),
         };
-        let device = DecoderDevice::choose(None, &devices);
+        let device = DecoderDevice::choose(None, None, &devices);
         (device, devices.opened.take().len())
     }
 
@@ -333,15 +345,17 @@ pub mod tests {
     #[test]
     fn a_device_that_is_not_ready_is_tried_again() {
         let nodes = [Fake::Capture, Fake::Late(2)];
-        assert_eq!(search(&nodes), (DecoderDevice::Found(path(1)), 6));
-        let nodes = [Fake::Late(usize::MAX)];
-        assert_eq!(search(&nodes), (DecoderDevice::Missing, SEARCHES));
+        assert_eq!(search(&nodes), (DecoderDevice::Found(path(1)), 4));
+        let nodes = [Fake::Late(usize::MAX), Fake::Capture, Fake::Unusable];
+        assert_eq!(search(&nodes), (DecoderDevice::Missing, TRIES + 2));
     }
 
     #[test]
     fn a_named_device_is_used_without_a_search() {
-        let device = DecoderDevice::choose(Some("/dev/video9".into()), &Untouched);
+        let device = DecoderDevice::choose(None, Some("/dev/video9".into()), &Untouched);
         assert_eq!(device, DecoderDevice::Named("/dev/video9".into()));
+        let device = DecoderDevice::choose(Some("Hantro".into()), None, &Untouched);
+        assert_eq!(device, DecoderDevice::Hantro);
     }
 
     #[test]
@@ -350,7 +364,7 @@ pub mod tests {
             nodes: &[DECODER],
             opened: RefCell::default(),
         };
-        let device = DecoderDevice::choose(Some("".into()), &devices);
+        let device = DecoderDevice::choose(None, Some("".into()), &devices);
         assert_eq!(device, DecoderDevice::Found(path(0)));
     }
 }

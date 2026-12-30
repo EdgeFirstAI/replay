@@ -90,9 +90,9 @@ H.264 and JPEG decoding:
 
 - Hardware V4L2 mem2mem decoder via videostream (`Decoder::create_ex`)
 - One decoder for the whole run, opened before the clock of the first loop starts
-- A decoder that fails is not used for the rest of the loop. It is replaced, on the same device, before the clock of the next loop starts, and so is one that could not be opened
+- A decoder that fails, or that has taken more pictures than it returned and can hold, is not used for the rest of the loop. It is replaced, on the same device, before the clock of the next loop starts, and so is one that could not be opened
 - At the start of each loop, input that was not decoded is dropped, and nothing is decoded until a message with a sequence parameter set or an IDR slice in Annex B format. A loop without one ends with a warning
-- Pictures sent to the decoder and pictures it returned are counted. Those still in the decoder when a loop ends, at most 20, are dropped when they come out in the next one
+- Messages with a picture that the decoder took, and pictures it returned, are counted. Those still in the decoder when a loop ends are dropped when they come out in the next one. The decoder holds at most 12 with V4L2 (4 input and 8 picture buffers in videostream) and 19 with Hantro
 - Transient OUTPUT-queue backpressure retries
 - JPEG decode through `edgefirst-codec` into a pre-allocated NV12 dma-buf ring
 
@@ -102,7 +102,8 @@ Finds the device that decodes H.264, before any other thread is started, and nam
 
 - A device already named there is used without a search
 - `VIDIOC_QUERYCAP` is sent to each `/dev/video*` device in numeric order, and `VIDIOC_ENUM_FMT` only to memory-to-memory devices. No other request is made
-- The search is repeated for up to two seconds while no decoder is found and a device answers `ENODEV`
+- While no decoder is found, the devices that answered `ENODEV` are tried again for up to two seconds
+- A device is opened with the V4L2 backend, which does not fall back to Hantro. `VSL_CODEC_BACKEND=hantro` selects the Hantro backend without a search
 - Without such a device, the Hantro backend is opened by name, which does not search the video devices
 - There is no search when no selected topic holds H.264 video
 
