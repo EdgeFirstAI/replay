@@ -96,12 +96,12 @@ H.264 and JPEG decoding:
 - A decoder with more pictures outstanding than it can hold, because it lost some, is used to the end of the loop and then replaced
 - At the start of each loop, input that was not decoded is dropped, and nothing is decoded until a message with a sequence parameter set or an IDR slice in Annex B format. A loop without one ends with a warning
 - Messages with a picture that the decoder took, and pictures it returned, are counted. Those still in the decoder when a loop ends are dropped when they come out in the next one. The decoder holds at most 12 with V4L2 (4 input and 8 picture buffers in videostream). For Hantro, whose buffers depend on the stream, 19 is an estimate: 16 reference pictures, the current one and 2 more
-- A picture gets the stamp of the message as many pictures back as the decoder held when it held the fewest, not counting pictures of the previous loop. Lost pictures therefore do not shift the stamps of the ones after them. The stamp is not the picture's own in these cases, and all but the first last until the decoder is replaced, which may not happen during the run:
+- A picture gets the stamp of the message as many pictures back as the decoder held when it held the fewest, not counting pictures of the previous loop. Lost pictures therefore do not shift the stamps of the ones after them. The stamp is not the picture's own in these cases. The third and fourth last until the decoder is replaced, and the second and fifth can. It may not be replaced during the run:
     - Late by the lost pictures, for a picture that was in the decoder when it lost others
-    - Late by the extra pictures, once the decoder holds more than before
+    - Late by the extra pictures, while the decoder holds more than before
     - Early by the difference, up to the number lost, once the decoder holds fewer pictures after it lost some
     - Early when pictures were lost before the decoder returned its first one: by as many, and by the messages that were ignored in between. The stamp is never from more pictures back than the decoder can hold
-    - Late by the other pictures, after a message with several pictures, which counts as one
+    - Late by the other pictures, after a message with several pictures, which counts as one, while they are in the decoder. The next loop then starts with as many pictures of the previous one, which have stamps of the new loop or are dropped when it has none yet
 - Transient OUTPUT-queue backpressure retries
 - JPEG decode through `edgefirst-codec` into a pre-allocated NV12 dma-buf ring
 

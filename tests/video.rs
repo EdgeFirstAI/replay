@@ -41,6 +41,7 @@ enum Content {
     KeyFrame,
     Frame,
     ParameterSet,
+    TwoFrames,
 }
 
 fn key_frame_every_second(index: u64) -> Content {
@@ -82,7 +83,8 @@ fn recording_of(format: &str, content: impl Fn(u64) -> Content) -> Vec<u8> {
         let mut nals = match content(i) {
             Content::KeyFrame => vec![0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x65],
             Content::Frame => vec![0, 0, 0, 1, 0x41],
-            Content::ParameterSet => vec![0, 0, 0, 1, 0x68],
+            Content::ParameterSet => vec![0, 0, 0, 1, 0x67],
+            Content::TwoFrames => vec![0, 0, 0, 1, 0x41, 0x80, i as u8 - 1, 0x55, 0, 0, 0, 1, 0x41],
         };
         nals.extend([0x80, i as u8, last]);
         let mut data = Vec::new();
@@ -363,6 +365,20 @@ fn a_message_without_a_picture_does_not_shift_the_stamps() {
     let mut kept = pictures(2);
     kept.retain(|(index, _)| *index != 20);
     assert_eq!(received.pictures, vec![kept; 2]);
+}
+
+#[test]
+fn a_picture_left_by_a_message_with_two_gets_no_stamp_of_the_loop_before() {
+    let video = recording_of("h264", |i| match i {
+        12 => Content::ParameterSet,
+        59 => Content::TwoFrames,
+        _ => key_frame_every_second(i),
+    });
+    let mut program = Program::new("two_pictures", &video);
+    let received = program.run_loops(3);
+    let mut expected = pictures(1);
+    expected.push((FRAMES - 2, FRAMES - 1));
+    assert_eq!(received.pictures, vec![expected; 3]);
 }
 
 #[test]

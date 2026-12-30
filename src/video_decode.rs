@@ -106,7 +106,7 @@ impl VideoDecoder {
     ///
     /// - For a picture that was in the decoder when it lost others, it is late
     ///   by the lost ones.
-    /// - Once the decoder holds more pictures than before, it is late by the
+    /// - While the decoder holds more pictures than before, it is late by the
     ///   extra ones.
     /// - Once the decoder holds fewer pictures after it lost some, it is early
     ///   by the difference, up to the number lost.
@@ -114,10 +114,12 @@ impl VideoDecoder {
     ///   is early by as many, and by the messages that were ignored in between.
     ///   It is never from more pictures back than the decoder can hold.
     /// - After a message with several pictures, which counts as one, it is late
-    ///   by the others.
+    ///   by the others while they are in the decoder. The next pass then starts
+    ///   with as many pictures of this one, which have stamps of that pass or
+    ///   are not returned when it has none yet.
     ///
-    /// All but the first last for as long as the decoder is used, which can be
-    /// the whole run.
+    /// The third and fourth last for as long as the decoder is used, and the
+    /// second and fifth can. That can be the whole run.
     ///
     /// The returned `Frame` borrows a slot from the VPU pool — keep it alive
     /// across the publish call(s) so the receiver can still open its fd.
@@ -260,7 +262,8 @@ struct Pictures {
     /// Pictures added since one was returned or a pause started.
     silence: usize,
     is_paused: bool,
-    /// Stamps of the last pictures added, without those dropped unsent.
+    /// Stamps of the last pictures added in this pass, without those dropped
+    /// unsent.
     stamps: VecDeque<Time>,
     /// Fewest pictures waiting after one was returned.
     lag: usize,
@@ -343,7 +346,8 @@ impl Pictures {
     }
 
     fn start_pass(&mut self) {
-        self.drop_unsent();
+        self.stamps.clear();
+        self.unsent = 0;
         self.silence = 0;
         self.is_paused = false;
         self.old = self.sent;

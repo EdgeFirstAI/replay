@@ -86,8 +86,7 @@ kind_of(const uint8_t* bytes, unsigned int length)
 {
     if (length <= 4 || memcmp(bytes, "\0\0\0\1", 4)) { return "other"; }
     switch (bytes[4] & 0x1f) {
-    case 7: return "key";
-    case 8: return "set";
+    case 7: return length > 9 && bytes[9] == 0x65 ? "key" : "set";
     default: return "delta";
     }
 }
