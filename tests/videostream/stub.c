@@ -10,6 +10,8 @@
 // STUB_FAIL_MS:      time that each of these failed calls takes
 // STUB_HOLD:         number of pictures that stay in the decoder
 // STUB_LOSE:         picture that is never returned
+// STUB_LOSE_EVERY:   pictures divisible by this number are never returned
+// STUB_SKIP_FROM:    picture from which none is returned until a key frame
 // STUB_SILENT:       the first decoder returns no pictures
 //
 // The width of a picture is the byte before the last one of its data.
@@ -61,6 +63,19 @@ vsl_decoder_create_ex(uint32_t codec, int fps, uint32_t backend)
     return &decoder;
 }
 
+static int
+is_lost(int picture, const char* kind)
+{
+    static int skips;
+    if (getenv("STUB_SKIP_FROM")) {
+        if (picture == setting("STUB_SKIP_FROM")) { skips = 1; }
+        if (!strcmp(kind, "key")) { skips = 0; }
+    }
+    int every = setting("STUB_LOSE_EVERY");
+    return skips || (every && picture % every == 0) ||
+           (getenv("STUB_LOSE") && picture == setting("STUB_LOSE"));
+}
+
 // Consumes the data, except for a last byte 0xEE.
 int
 vsl_decode_frame(void*         dec,
@@ -91,8 +106,7 @@ vsl_decode_frame(void*         dec,
     *used = bytes[length - 1] == 0xEE ? length - 1 : length;
 
     if (created == 1 && setting("STUB_SILENT")) { return 0; }
-    if (strcmp(kind, "other") &&
-        !(getenv("STUB_LOSE") && bytes[length - 2] == setting("STUB_LOSE"))) {
+    if (strcmp(kind, "other") && !is_lost(bytes[length - 2], kind)) {
         pictures[end_picture++ % MAX_PICTURES] = bytes[length - 2];
     }
     if (end_picture - first_picture <= setting("STUB_HOLD")) { return 0; }

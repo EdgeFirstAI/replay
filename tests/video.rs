@@ -317,26 +317,56 @@ fn a_decoder_that_returns_nothing_is_replaced_before_the_next_loop() {
     assert_eq!(program.calls("create").len(), 2);
     let first_decoder = fs::read_to_string(program.dir.join("calls")).unwrap();
     let first_decoder = first_decoder.split("release").next().unwrap();
-    assert_eq!(first_decoder.matches("decode").count(), HELD as usize + 1);
-    assert_eq!(received.log.matches("did not come out").count(), 1);
+    assert_eq!(
+        first_decoder.matches("decode").count(),
+        2 * (HELD as usize + 1)
+    );
+    assert_eq!(received.log.matches("returned no picture").count(), 1);
 }
 
 /// Most pictures that the V4L2 decoder of the library holds.
 const HELD: u64 = 12;
 
+/// The pictures of one loop without those that are lost.
+fn pictures_except(is_lost: impl Fn(u64) -> bool) -> Vec<(u64, u64)> {
+    let mut kept = pictures(0);
+    kept.retain(|(index, _)| !is_lost(*index));
+    kept
+}
+
 #[test]
-fn a_decoder_that_loses_pictures_is_replaced_when_it_should_hold_too_many() {
-    const LOST: u64 = 20;
+fn a_decoder_that_loses_pictures_is_replaced_between_loops() {
     let mut program = Program::new("lossy", &recording("h264", true));
-    program.command.env("STUB_LOSE", LOST.to_string());
+    program.command.env("STUB_LOSE", "20");
     program.command.args(["--replay-speed", "4"]);
     let received = program.run_loops(HELD as usize + 3);
-    let mut kept = pictures(0);
-    kept.retain(|(index, _)| *index != LOST);
-    let mut expected: Vec<_> = (0..HELD as usize).map(|n| kept[n..].to_vec()).collect();
-    expected.extend([vec![], kept.clone(), kept[1..].to_vec()]);
+    let kept = pictures_except(|index| index == 20);
+    let mut expected: Vec<_> = (0..=HELD as usize).map(|n| kept[n..].to_vec()).collect();
+    expected.extend([kept.clone(), kept[1..].to_vec()]);
     assert_eq!(received.pictures, expected);
     assert_eq!(program.calls("create").len(), 2);
+}
+
+#[test]
+fn pictures_are_published_to_the_end_of_a_loop_when_many_are_lost() {
+    let kept = pictures_except(|index| index % 3 == 0);
+    assert!(pictures(0).len() - kept.len() > HELD as usize);
+    for (name, options, loops) in [("many", &[][..], 2), ("many_once", &["--one-shot"], 1)] {
+        let mut program = Program::new(name, &recording("h264", true));
+        program.command.env("STUB_LOSE_EVERY", "3").args(options);
+        let received = program.run_loops(loops);
+        assert_eq!(received.pictures, vec![kept.clone(); loops]);
+    }
+}
+
+#[test]
+fn a_decoder_that_skips_to_a_key_frame_is_used_again_from_there() {
+    let mut program = Program::new("skips", &recording("h264", true));
+    program.command.env("STUB_SKIP_FROM", "20");
+    let received = program.run_loops(2);
+    let kept = pictures_except(|index| (20..FIRST_KEY_FRAME + 30).contains(&index));
+    assert_eq!(received.pictures, vec![kept; 2]);
+    assert_eq!(received.log.matches("No key frame").count(), 0);
 }
 
 const ONCE: [&str; 3] = ["--one-shot", "--replay-speed", "20"];

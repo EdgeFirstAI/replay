@@ -447,7 +447,10 @@ fn replay(
 
     loop {
         info!("Replaying MCAP file {:?}", args.mcap);
-        if video_decoder.as_ref().is_some_and(VideoDecoder::has_failed) {
+        if video_decoder
+            .as_ref()
+            .is_some_and(VideoDecoder::needs_replacement)
+        {
             video_decoder = None;
             if let Some(publisher) = &mut hal_publisher {
                 publisher.release_sources();

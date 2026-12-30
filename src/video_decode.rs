@@ -63,7 +63,8 @@ impl VideoDecoder {
         self.needs_key_frame = true;
     }
 
-    /// Logs a warning when the messages of this pass had no key frame.
+    /// Logs a warning when the messages of this pass had no key frame, or when
+    /// the decoder lost too many pictures to be used for another pass.
     pub fn end_pass(&self) {
         if self.needs_key_frame && self.ignored > 0 {
             warn!(
@@ -72,11 +73,19 @@ impl VideoDecoder {
                 self.ignored
             );
         }
+        if self.pictures.too_many() && !self.pictures.is_paused() {
+            warn!(
+                "{} pictures did not come out of the video decoder, which is not used for \
+                 another loop",
+                self.pictures.waiting()
+            );
+        }
     }
 
-    /// Whether the decoder has failed. It decodes nothing from then on.
-    pub fn has_failed(&self) -> bool {
-        self.has_failed
+    /// Whether the decoder failed, or lost too many pictures to be used for
+    /// another pass.
+    pub fn needs_replacement(&self) -> bool {
+        self.has_failed || self.pictures.is_paused() || self.pictures.too_many()
     }
 
     /// Visible (post-crop) frame rectangle as reported by the H264 decoder.
@@ -91,6 +100,10 @@ impl VideoDecoder {
     /// The returned `Frame` borrows a slot from the VPU pool — keep it alive
     /// across the publish call(s) so the receiver can still open its fd.
     ///
+    /// When the decoder returns nothing for more messages than it can hold,
+    /// messages are ignored until the next key frame. When it returns nothing
+    /// after that either, it has failed.
+    ///
     /// `decode_frame` is transiently fallible: the V4L2 m2m OUTPUT queue
     /// can be momentarily full and the backend returns an `Io("Decoder Error")`
     /// until a slot frees up. We retry the same data on error, sleeping
@@ -99,19 +112,24 @@ impl VideoDecoder {
     /// # Errors
     ///
     /// When the decoder still fails after the last attempt. It is not used
-    /// again, and neither is one that holds more pictures than it can.
+    /// again.
     pub fn decode_h264_msg(&mut self, data: &[u8]) -> Result<Option<Frame>, Box<dyn Error>> {
         if self.has_failed {
             return Ok(None);
         }
         let frame = self.decode(data)?;
-        if self.pictures.too_many() {
-            error!(
-                "{} pictures did not come out of the video decoder, H.264 is published \
-                 without pictures for the rest of this loop",
-                self.pictures.waiting()
-            );
-            self.has_failed = true;
+        if self.pictures.is_silent() {
+            if self.pictures.pause() {
+                warn!("The video decoder returned nothing, waiting for the next key frame");
+                self.last_data.clear();
+                self.needs_key_frame = true;
+            } else {
+                error!(
+                    "The video decoder returned no picture, H.264 is published without \
+                     pictures for the rest of this loop"
+                );
+                self.has_failed = true;
+            }
         }
         Ok(frame)
     }
@@ -122,7 +140,9 @@ impl VideoDecoder {
         const RETRY_SLEEP: Duration = Duration::from_millis(5);
 
         if self.needs_key_frame && !starts_decoding(data) {
-            self.ignored += 1;
+            if !self.pictures.is_paused() {
+                self.ignored += 1;
+            }
             return Ok(None);
         }
         self.needs_key_frame = false;
@@ -206,6 +226,9 @@ struct Pictures {
     sent: usize,
     /// How many of the next pictures belong to an earlier pass.
     old: usize,
+    /// Pictures added since one was returned or a pause started.
+    silence: usize,
+    is_paused: bool,
 }
 
 impl Pictures {
@@ -215,11 +238,14 @@ impl Pictures {
             unsent: 0,
             sent: 0,
             old: 0,
+            silence: 0,
+            is_paused: false,
         }
     }
 
     fn add(&mut self) {
         self.unsent += 1;
+        self.silence += 1;
     }
 
     /// Counts the added pictures as taken by the decoder.
@@ -230,6 +256,8 @@ impl Pictures {
 
     /// Counts a returned picture. Returns whether it belongs to this pass.
     fn returned(&mut self) -> bool {
+        self.silence = 0;
+        self.is_paused = false;
         self.sent = self.sent.saturating_sub(1);
         let is_old = self.old > 0;
         self.old = self.old.saturating_sub(1);
@@ -240,12 +268,32 @@ impl Pictures {
         self.unsent + self.sent
     }
 
+    /// Whether nothing was returned for more pictures than the decoder holds.
+    fn is_silent(&self) -> bool {
+        self.silence > self.most_held
+    }
+
+    /// Whether nothing was returned since a pause started.
+    fn is_paused(&self) -> bool {
+        self.is_paused
+    }
+
+    /// Starts a pause, and drops the pictures that were not sent. Returns
+    /// false when nothing was returned since the last one.
+    fn pause(&mut self) -> bool {
+        self.unsent = 0;
+        self.silence = 0;
+        !std::mem::replace(&mut self.is_paused, true)
+    }
+
     fn too_many(&self) -> bool {
         self.waiting() > self.most_held
     }
 
     fn start_pass(&mut self) {
         self.unsent = 0;
+        self.silence = 0;
+        self.is_paused = false;
         self.old = self.sent;
     }
 }

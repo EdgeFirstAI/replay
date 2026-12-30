@@ -90,9 +90,11 @@ H.264 and JPEG decoding:
 
 - Hardware V4L2 mem2mem decoder via videostream (`Decoder::create_ex`)
 - One decoder for the whole run, opened before the clock of the first loop starts
-- A decoder that fails, or that has taken more pictures than it returned and can hold, is not used for the rest of the loop. It is replaced, on the same device, before the clock of the next loop starts, and so is one that could not be opened
+- A decoder that fails is not used for the rest of the loop. It is replaced, on the same device, before the clock of the next loop starts, and so is one that could not be opened
+- A decoder that returns nothing for more pictures than it can hold gets no input until the next key frame. When it returns nothing after that either, it has failed
+- A decoder with more pictures outstanding than it can hold, because it lost some, is used to the end of the loop and then replaced
 - At the start of each loop, input that was not decoded is dropped, and nothing is decoded until a message with a sequence parameter set or an IDR slice in Annex B format. A loop without one ends with a warning
-- Messages with a picture that the decoder took, and pictures it returned, are counted. Those still in the decoder when a loop ends are dropped when they come out in the next one. The decoder holds at most 12 with V4L2 (4 input and 8 picture buffers in videostream) and 19 with Hantro
+- Messages with a picture that the decoder took, and pictures it returned, are counted. Those still in the decoder when a loop ends are dropped when they come out in the next one. The decoder holds at most 12 with V4L2 (4 input and 8 picture buffers in videostream). For Hantro, whose buffers depend on the stream, 19 is an estimate: 16 reference pictures, the current one and 2 more
 - Transient OUTPUT-queue backpressure retries
 - JPEG decode through `edgefirst-codec` into a pre-allocated NV12 dma-buf ring
 
