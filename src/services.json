@@ -21,6 +21,7 @@
     "robot/safety_stop": ["controller"],
     "estop": [],
     "follow/enable": [],
+    "follow/cmd": [],
     "odometry": ["odometry"],
     "tf": ["costmap", "odometry"],
     "tf_static": []

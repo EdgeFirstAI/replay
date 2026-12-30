@@ -206,6 +206,19 @@ Synthesize `edgefirst_msgs/msg/CameraFrame` to match camera 4.x:
 - Skip recorded `DmaBuffer` and `CameraFrame` — fds are process-local
 - Default topic is `camera/frame` (`--dma-topic`)
 
+### Topics That Command the Robot
+
+Replay does not publish control and command messages by default. When a service gets a new topic that commands or controls the robot, add its exact name in all of these places together:
+
+- `COMMAND_TOPICS` in `src/topics.rs`
+- `src/services.json`, with the services that publish it, or an empty list
+- The help of `--allow-command-topics` in `src/args.rs`
+- The table under "Topics that command the robot" in `README.md`
+- The accepted values of `ALLOW_COMMAND_TOPICS` in `replay.default`
+- `CHANGELOG.md`
+
+Do not add status or feedback topics. Tests compare the names in the help, `README.md`, `replay.default` and the breaking change in `CHANGELOG.md` with `COMMAND_TOPICS`, and must keep passing.
+
 ### Common Pitfalls
 
 1. **Don't reintroduce tokio `#[tokio::main]`** — HAL GL `blocking_recv` panics

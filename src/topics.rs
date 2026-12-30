@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use zenoh::key_expr::OwnedKeyExpr;
 
 /// Topics that command the robot, by their exact names.
-pub const COMMAND_TOPICS: [&str; 11] = [
+pub const COMMAND_TOPICS: [&str; 12] = [
     "cmd_vel",
     "safety_stop",
     "estop",
@@ -15,6 +15,7 @@ pub const COMMAND_TOPICS: [&str; 11] = [
     "controller/mode",
     "controller/cmd",
     "follow/enable",
+    "follow/cmd",
     "planner/goal_pose",
     "planner/goal",
     "robot/cmd_vel",

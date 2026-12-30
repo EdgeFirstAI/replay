@@ -58,6 +58,7 @@ IGNORE_TOPICS=""
 #   controller/mode
 #   controller/cmd
 #   follow/enable
+#   follow/cmd
 #   planner/goal_pose
 #   planner/goal
 #   robot/cmd_vel
