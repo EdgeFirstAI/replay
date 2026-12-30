@@ -68,7 +68,7 @@ The playback time of each message. Two readings of the log times before the firs
 - Log times come from the message indexes, or from the messages when the indexes are missing or incomplete
 - `clock_step` Metadata records are read through the summary, or by a scan of the file, and each step is subtracted from the messages logged after it
 - The typical interval of a topic is the median gap between its messages, to within 1/64
-- On the timeline sorted by log time, a gap longer than ten typical intervals of the topic that ends it is shortened to one interval
+- On the timeline sorted by log time, a gap longer than 60 s and than ten typical intervals of the topic that ends it is shortened to one interval
 - A message logged before the previous one of its topic is due with the latest message before it in the file
 - The log times of at most 16,384 messages are held at once, whatever the length of the recording. What is kept for the whole recording is one entry for each clock step, each shortened pause and each topic
 

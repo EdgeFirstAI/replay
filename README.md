@@ -214,11 +214,13 @@ Holding these topics back does not stop a running controller from acting on the 
 
 Messages are sent in the order of their log times, with the gaps they were recorded with, divided by `--replay-speed`. Recorders can write a message after others that were logged later, so replay reads ahead and holds up to 64 MiB of messages to put them in order. When that is not enough, a message that is found too late is sent at once. The messages of one topic are always sent in the order they were written.
 
-Steps of the recorder's clock that are described by `clock_step` records are taken out. Any other pause longer than ten typical intervals of the topic that ends it is shortened to one interval, where the typical interval is the median gap between the messages of that topic.
+Steps of the recorder's clock that are described by `clock_step` records are taken out. Any other pause is shortened to one typical interval of the topic that ends it when it is longer than 60 s and also longer than ten of these intervals, where the typical interval is the median gap between the messages of that topic. Every pause of up to 60 s plays as recorded, also when it is a step of the clock without a `clock_step` record.
 
-This also shortens real pauses when the median gap of the topic that ends them is far below its period: a topic sent in bursts, a topic with two publishers, or a recording that holds only a topic with irregular gaps. Such a recording plays in less time than it covers.
+This also shortens real pauses of more than 60 s when the median gap of the topic that ends them is far below its period: a topic sent in bursts, a topic with two publishers, or a recording that holds only a topic with irregular gaps. Such a recording plays in less time than it covers.
 
 A step back of the clock without a `clock_step` record is not detected: the messages after it are sent at once until the log time catches up.
+
+Where possible, wait for the clock to be synchronized before starting a recording, so that the recording has no clock step in it. This is not always possible.
 
 Samples are sent with Zenoh's default congestion control, which drops them when a subscriber or the network cannot keep up. The `/clock_step` topic is not published.
 

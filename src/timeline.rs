@@ -28,7 +28,7 @@ const LONG_GAP: i128 = 10;
 const MAX_STEPS: usize = 8;
 
 /// A gap of at most this many nanoseconds is never shortened.
-const SHORTEST_LONG_GAP: i128 = 0;
+const SHORTEST_LONG_GAP: i128 = 60_000_000_000;
 
 /// Most messages that are put in order at once.
 const WINDOW: usize = 1 << 14;
@@ -108,9 +108,9 @@ pub struct Timeline<'a> {
 
 impl<'a> Timeline<'a> {
     /// Builds the timeline of a recording. Recorded clock steps are taken out,
-    /// and each remaining pause longer than about ten typical intervals of the
-    /// topic that ends it is shortened to one interval. `published` tells
-    /// whether the messages of a topic are sent.
+    /// and each remaining pause longer than 60 s and than about ten typical
+    /// intervals of the topic that ends it is shortened to one interval.
+    /// `published` tells whether the messages of a topic are sent.
     pub fn read(
         data: &'a [u8],
         summary: Option<&'a Summary>,
@@ -651,19 +651,41 @@ mod tests {
         assert_eq!(typical.get(&1), None);
     }
 
-    #[test]
-    fn a_gap_of_ten_intervals_is_kept_and_a_longer_one_is_shortened() {
-        let mut messages = regular(0, T0, 100 * MS, 5);
-        let last = T0 + 400 * MS;
-        messages.push((0, last + 1000 * MS));
+    /// Offset of a message that comes `gap` after five regular ones, and of
+    /// the next one.
+    fn after_a_gap(interval: u64, gap: u64) -> [u64; 2] {
+        let mut messages = regular(0, T0, interval, 5);
+        messages.extend(regular(0, T0 + 4 * interval + gap, interval, 2));
         let t = play(&messages, &[]);
-        assert_eq!(offset(t[0], t[5]), 1400 * MS);
+        [offset(t[0], t[5]), offset(t[0], t[6])]
+    }
 
-        messages[5].1 = last + 1001 * MS;
-        messages.push((0, last + 1101 * MS));
+    #[test]
+    fn a_gap_of_a_minute_is_kept_and_a_longer_one_is_shortened() {
+        for gap in [1001 * MS, 59 * SEC, 60 * SEC] {
+            let expected = [400 * MS + gap, 500 * MS + gap];
+            assert_eq!(after_a_gap(100 * MS, gap), expected);
+        }
+        for gap in [60 * SEC + 1, 61 * SEC] {
+            assert_eq!(after_a_gap(100 * MS, gap), [500 * MS, 600 * MS]);
+        }
+    }
+
+    #[test]
+    fn a_gap_of_ten_long_intervals_is_kept_and_a_longer_one_is_shortened() {
+        let interval = 10 * SEC;
+        assert_eq!(after_a_gap(interval, 100 * SEC), [140 * SEC, 150 * SEC]);
+        assert_eq!(after_a_gap(interval, 101 * SEC), [50 * SEC, 60 * SEC]);
+    }
+
+    #[test]
+    fn a_topic_sent_in_bursts_keeps_its_pauses() {
+        let messages: Vec<_> = (0..4)
+            .flat_map(|i| regular(0, T0 + i * 55 * SEC, 10 * MS, 20))
+            .collect();
         let t = play(&messages, &[]);
-        assert_eq!(offset(t[0], t[5]), 500 * MS);
-        assert_eq!(offset(t[0], t[6]), 600 * MS);
+        let recorded: Vec<_> = messages.iter().map(|(_, time)| time - T0).collect();
+        assert_eq!(offsets(&t), recorded);
     }
 
     #[test]

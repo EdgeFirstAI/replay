@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--recorded-hostname` (env `RECORDED_HOSTNAME`) names the hostname to remove from recordings without a usable record, and is ignored for the others. A warning is logged when the topics of a recording without the record may start with a hostname. The option alone does not release a command topic, and replay stops when removing a hostname would give two topics the same name.
 - `--restamp` (env `RESTAMP`) shifts message stamps and sample timestamps by one fixed amount per loop, so that the recording starts at the current time.
 - Samples carry the recorded `publish_time` as their Zenoh timestamp.
-- `clock_step` records are honoured, and other pauses longer than ten typical intervals of the topic are shortened to one interval.
+- `clock_step` records are honoured, and other pauses longer than 60 s and than ten typical intervals of the topic are shortened to one interval.
 - `--system` covers the costmap, planner, controller and odometry services, and both the short and the `edgefirst-` unit names of every service.
 - Files without a summary or an end, for example after a power loss, can be replayed.
 
