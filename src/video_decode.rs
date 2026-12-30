@@ -68,7 +68,7 @@ impl VideoDecoder {
     /// Logs a warning when the messages of this pass had no key frame, or when
     /// the decoder lost too many pictures to be used for another pass.
     pub fn end_pass(&self) {
-        if self.needs_key_frame && self.ignored > 0 {
+        if self.needs_key_frame && self.ignored > 0 && !self.pictures.is_paused() {
             warn!(
                 "No key frame in {} H.264 messages, which are published without pictures. \
                  Decoding needs an Annex B stream with an IDR frame or a sequence parameter set",

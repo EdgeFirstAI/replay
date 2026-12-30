@@ -492,6 +492,20 @@ fn video_without_a_key_frame_is_reported_once() {
 }
 
 #[test]
+fn a_decoder_that_stops_after_a_key_frame_does_not_report_a_missing_one() {
+    let video = recording_of("h264", |i| match i {
+        FIRST_KEY_FRAME => Content::KeyFrame,
+        _ => Content::Frame,
+    });
+    let mut program = Program::new("stops", &video);
+    program.command.env("STUB_SKIP_FROM", "20");
+    let log = program.run(&ONCE);
+    let waits = log.matches("waiting for the next key frame").count();
+    assert_eq!(waits, 1, "{log}");
+    assert_eq!(log.matches("No key frame").count(), 0, "{log}");
+}
+
+#[test]
 fn a_named_decoder_device_is_used() {
     let mut program = Program::new("named", &recording("h264", true));
     program.command.env(DEVICE, "/dev/video77");
