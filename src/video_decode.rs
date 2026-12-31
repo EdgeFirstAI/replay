@@ -35,6 +35,10 @@ const JPEG_RING_DEPTH: usize = 4;
 /// one before it gets a kept buffer back.
 const STARVED_AFTER: usize = 3;
 
+/// Pictures after the decoder got kept buffers back within which it gets some
+/// back again only for want of buffers.
+const STARVED_AGAIN_WITHIN: usize = 8;
+
 /// Time that the decoder fails to take data before it gets a kept buffer back.
 const STALLED_AFTER: Duration = Duration::from_millis(100);
 
@@ -92,6 +96,9 @@ pub struct VideoDecoder {
     released: usize,
     /// Whether a key frame was sent since a message without a picture returned.
     had_key_frame: bool,
+    /// Value of `frame_count` when the decoder last went on after it got kept
+    /// buffers back.
+    resumed_at: Option<usize>,
     decoder: Decoder,
     last_data: Vec<u8>,
     /// Messages ignored in this pass while waiting for a key frame.
@@ -121,6 +128,7 @@ impl VideoDecoder {
             max_kept,
             released: 0,
             had_key_frame: false,
+            resumed_at: None,
             decoder: Decoder::create_ex(DecoderCodec::H264, 30, backend)?,
             last_data: Vec::new(),
             ignored: 0,
@@ -158,12 +166,18 @@ impl VideoDecoder {
     }
 
     /// Keeps fewer pictures when the decoder went on after it got buffers back,
-    /// without a key frame in between.
+    /// without a key frame in between or for the second time within
+    /// [`STARVED_AGAIN_WITHIN`] pictures.
     fn resume(&mut self) {
         let released = std::mem::take(&mut self.released);
         let had_key_frame = std::mem::take(&mut self.had_key_frame);
+        if released == 0 {
+            return;
+        }
+        let last = self.resumed_at.replace(self.frame_count);
+        let is_again = last.is_some_and(|last| self.frame_count - last <= STARVED_AGAIN_WITHIN);
         let max_kept = self.max_kept.saturating_sub(released).max(1);
-        if had_key_frame || max_kept == self.max_kept {
+        if (had_key_frame && !is_again) || max_kept == self.max_kept {
             return;
         }
         warn!(

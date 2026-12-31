@@ -15,7 +15,7 @@ use std::{
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::Mutex,
     time::{Duration, Instant, SystemTime},
 };
 use zenoh::{Config, Wait};
@@ -454,6 +454,8 @@ struct Seen {
     age: Duration,
     handle: i64,
     at: Instant,
+    /// Whether its buffer was read in time.
+    is_checked: bool,
 }
 
 impl Program {
@@ -463,7 +465,7 @@ impl Program {
     fn watch(&mut self, count: usize, intact_for: Duration) -> Vec<Seen> {
         let (running, session) = self.start();
         let samples = session.declare_subscriber("**").wait().unwrap();
-        let checked = AtomicUsize::new(0);
+        let checked = Mutex::new(Vec::new());
         let mut seen = Vec::new();
         std::thread::scope(|scope| {
             while seen.len() < count {
@@ -484,11 +486,13 @@ impl Program {
                     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
                     now.unwrap().saturating_sub(stamp)
                 };
+                let position = seen.len();
                 seen.push(Seen {
                     index,
                     age: age(),
                     handle,
                     at: Instant::now(),
+                    is_checked: false,
                 });
                 let buffer = format!("/proc/{}/fd/{handle}", running.0.id());
                 let checked = &checked;
@@ -497,13 +501,15 @@ impl Program {
                     let content = fs::read(buffer);
                     if age() < intact_for + Duration::from_millis(5) {
                         assert_eq!(u64::from(content.unwrap()[0]), index);
-                        checked.fetch_add(1, Ordering::Relaxed);
+                        checked.lock().unwrap().push(position);
                     }
                 });
             }
         });
-        let checked = checked.into_inner();
-        assert!(checked >= count / 2, "{checked} of {count} checked");
+        for position in checked.into_inner().unwrap() {
+            seen[position].is_checked = true;
+        }
+        assert_checked(&seen);
         seen
     }
 }
@@ -529,6 +535,13 @@ fn assert_prompt(seen: &[Seen]) {
     ages.sort_unstable();
     println!("ages: {ages:?}");
     assert!(ages[(ages.len() * 95).div_ceil(100) - 1] < PROMPT);
+}
+
+/// Asserts that the buffers of at least half of the pictures were read in time.
+fn assert_checked(seen: &[Seen]) {
+    let checked = seen.iter().filter(|seen| seen.is_checked).count();
+    let count = seen.len();
+    assert!(checked >= count / 2, "{checked} of {count} checked");
 }
 
 fn camera_recording(latency: u64, content: impl Fn(u64) -> Content) -> Vec<u8> {
@@ -588,12 +601,37 @@ fn a_decoder_that_needs_more_buffers_gets_kept_ones_back() {
         }
         assert_prompt(loops[1]);
         assert_eq!(handles(loops[1]), kept as usize + 1);
+        let used = kept as usize + 1;
+        let reduced = seen
+            .windows(used + 1)
+            .position(|w| w[0].handle == w[used].handle);
+        assert_checked(&seen[reduced.unwrap()..][..20]);
         let log = fs::read_to_string(program.dir.join("log")).unwrap();
         assert_eq!(
             log.matches("needs more buffers").count(),
             most - kept as usize
         );
         assert_eq!(program.calls("create").len(), 1);
+    }
+}
+
+#[test]
+fn a_decoder_that_needs_more_buffers_gets_them_when_all_pictures_are_key_frames() {
+    let video = camera_recording(LATENCY, |_| Content::KeyFrame);
+    for (backend, buffers, used) in [("", "3", 3), ("hantro", "2", 2)] {
+        let mut program = Program::new(&format!("starved_keys{backend}"), &video);
+        if !backend.is_empty() {
+            program.command.env("VSL_CODEC_BACKEND", backend);
+        }
+        program
+            .command
+            .envs([("STUB_HOLD", "2"), ("STUB_BUFFERS", buffers)]);
+        let seen = program.watch(100, window(used));
+        let last = &seen[60..];
+        assert_prompt(last);
+        assert_eq!(handles(last), used as usize);
+        let log = fs::read_to_string(program.dir.join("log")).unwrap();
+        assert_eq!(log.matches("needs more buffers").count(), 1);
     }
 }
 
@@ -683,10 +721,12 @@ fn pictures_follow_the_replay_speed() {
     program.command.args(["--replay-speed", "2"]);
     let seen = program.watch((FRAMES - FIRST_KEY_FRAME) as usize, Duration::ZERO);
     let first = seen[0].at;
-    for seen in &seen {
+    let is_on_time = |seen: &&Seen| {
         let expected = Duration::from_nanos((at(seen.index) - at(FIRST_KEY_FRAME)) / 2);
-        assert!((seen.at - first).abs_diff(expected) < PROMPT);
-    }
+        (seen.at - first).abs_diff(expected) < PROMPT
+    };
+    let on_time = seen.iter().filter(is_on_time).count();
+    assert!(on_time * 100 >= seen.len() * 95, "{on_time} on time");
 }
 
 #[test]

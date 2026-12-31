@@ -139,7 +139,8 @@ Pictures are decoded ahead of time. Each is published at the playback time of it
 
 Published pictures use four file descriptors in turn, and the buffer of a picture is not written to until three more pictures are published. With the Hantro library it is three descriptors and two more pictures. The exceptions are:
 
-- When the decoder stops because it needs more buffers, it gets the oldest ones back. From then on fewer pictures stay intact, at least one, under one descriptor more than that, and replay logs a warning. A model that counted the descriptors before takes about two seconds to count again.
+- When the decoder stops because it needs more buffers, it gets the oldest ones back. From then on fewer pictures stay intact, at least one, under one descriptor more than that, and replay logs a warning. A running model still counts the earlier descriptors until it has received 64 more pictures, which takes about two seconds at 30 FPS and four at 15 FPS. In that time a model that falls behind can read a picture that is already being overwritten: at 30 FPS it takes pictures to be intact for 92 ms after their stamp when it counted four descriptors, but they are for only 67 ms with two pictures kept, and 33 ms with one.
+- When damaged video makes the decoder lose three or more pictures in a row, it gets the oldest buffers back as well. If the pictures resume without a key frame, replay cannot tell this from a decoder that needs more buffers: it logs the same warning, and fewer pictures stay intact for the rest of the run.
 - When the stamp of a picture is earlier than the one before it, the pictures before it stay intact for a shorter time than the gaps between their stamps suggest.
 
 ### Running a model on a recording
@@ -239,6 +240,8 @@ Holding these topics back does not stop a running controller from acting on the 
 ### Timing
 
 Recorded messages are sent in the order of their log times, with the gaps they were recorded with, divided by `--replay-speed`. Recorders can write a message after others that were logged later, so replay reads ahead and holds up to 64 MiB of messages to put them in order. When that is not enough, a message that is found too late is sent at once. Up to 64 MiB more are held to decode video ahead of time. The messages of one topic are always sent in the order they were written.
+
+Pictures decoded from H.264 are sent at the playback time of their stamp, but at most two seconds before their video message. When the stamps of a recording are two to ten seconds behind its log times throughout, every picture is therefore sent two seconds before its video message and the other messages logged with it.
 
 Steps of the recorder's clock that are described by `clock_step` records are taken out. Any other pause is shortened to one typical interval of the topic that ends it when it is longer than 60 s and also longer than ten of these intervals, where the typical interval is the median gap between the messages of that topic. Every pause of up to 60 s plays as recorded, also when it is a step of the clock without a `clock_step` record.
 

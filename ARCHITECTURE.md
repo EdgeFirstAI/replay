@@ -117,7 +117,7 @@ H.264 and JPEG decoding:
 - The buffers of the last published pictures are kept from the decoder:
     - V4L2 has eight picture buffers and three are kept, which leaves five while a picture is decoded and four once one is ready to be published
     - Hantro allocates two buffers more than the decoder asks for, and two are kept, which leaves as many as it asks for while a picture is decoded
-- The decoder gets the oldest kept buffer back when it takes three messages in a row without returning a picture, and with each further one, or when it fails to take data for 100 ms. When it then returns a picture without a key frame in between, fewer are kept from then on, at least one, also by a decoder that replaces it. With a key frame in between, the number stays
+- The decoder gets the oldest kept buffer back when it takes three messages in a row without returning a picture, and with each further one, or when it fails to take data for 100 ms. When it then returns a picture without a key frame in between, fewer are kept from then on, at least one, also by a decoder that replaces it. With a key frame in between, the number stays, unless the decoder got buffers back less than nine pictures before
 - A kept buffer is not given back when the decoder has replaced its buffers, for example for another picture size. It is recognised by the inode of the buffer. The Hantro library leaves its old buffers open, so there they are given back. When the decoder is closed, it is stopped before the kept buffers are freed
 - Transient OUTPUT-queue backpressure retries
 - JPEG decode through `edgefirst-codec` into a pre-allocated NV12 dma-buf ring
