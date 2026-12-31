@@ -160,6 +160,7 @@ sudo edgefirst-replay recording.mcap --system --restamp --ignore-topics "model/*
 - A clock step in the recording ends this for the rest of the loop. After a step back, the model skips every picture. After a step forward or a pause that is shortened, the stamps are ahead of the current time, and the model no longer skips pictures that are too old: when it is slow, it can read a picture that was overwritten. Replay logs a warning when it starts.
 - The recorded results of other services were made with the recorded model. To run fusion on the new results, start it before replay as well and use `--ignore-topics "model/** fusion/**"`.
 - The recording needs H.264 video, with stamps from the same clock as its log times.
+- Replay must decode with a V4L2 device. With the Hantro library, which is used when there is no such device or `VSL_CODEC_BACKEND` is `hantro`, the pictures are published with a row length of 1.5 times the true one. The model then receives distorted pictures and finds nothing in them, and no warning is logged.
 
 ### Topic names
 
