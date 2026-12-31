@@ -4,7 +4,10 @@
 //! Messages read ahead of the time they are sent, so that their video can be
 //! decoded early.
 
-use crate::{schedule::MAX_HELD, timeline::offset};
+use crate::{
+    schedule::{size, MAX_HELD},
+    timeline::offset,
+};
 use mcap::Message;
 use std::{collections::VecDeque, time::Duration};
 
@@ -24,6 +27,7 @@ pub struct Upcoming<I> {
     is_video: fn(&Message) -> bool,
     read: VecDeque<Item>,
     read_bytes: usize,
+    max_read: usize,
     /// How many of the messages in `read` were passed by [`Self::next_video`].
     passed: usize,
 }
@@ -38,6 +42,7 @@ where
             is_video,
             read: VecDeque::new(),
             read_bytes: 0,
+            max_read: MAX_HELD,
             passed: 0,
         }
     }
@@ -54,7 +59,7 @@ where
     pub fn pop(&mut self) -> Option<Item> {
         self.peek()?;
         let item = self.read.pop_front()?;
-        self.read_bytes -= item.message.data.len();
+        self.read_bytes -= size(&item.message);
         self.passed = self.passed.saturating_sub(1);
         Some(item)
     }
@@ -76,7 +81,7 @@ where
                     return self.read.get(index);
                 }
             }
-            if self.read_bytes > MAX_HELD || !self.read_one() {
+            if self.read_bytes > self.max_read || !self.read_one() {
                 return None;
             }
         }
@@ -86,7 +91,7 @@ where
         let Some(item) = self.messages.next() else {
             return false;
         };
-        self.read_bytes += item.message.data.len();
+        self.read_bytes += size(&item.message);
         self.read.push_back(item);
         true
     }
@@ -138,6 +143,34 @@ mod tests {
         upcoming.pop();
         upcoming.pop();
         assert_eq!(at(upcoming.next_video()), None);
+    }
+
+    #[test]
+    fn the_messages_read_ahead_are_limited_when_they_are_empty() {
+        let mut recording = Recording::new();
+        recording.json("/imu", T0, "");
+        let data = recording.finish();
+        let message = crate::messages(&data).unwrap().next().unwrap();
+        assert!(message.data.is_empty());
+        let items = std::iter::repeat_with(|| Item {
+            due: 0,
+            message: message.clone(),
+        });
+        let mut upcoming = Upcoming {
+            max_read: 10 * size_of::<Message>(),
+            ..Upcoming::new(items.take(1000), |_| false)
+        };
+        let mut sent = 0;
+        loop {
+            assert!(upcoming.next_video().is_none());
+            assert!(upcoming.read.len() <= 11, "{}", upcoming.read.len());
+            if upcoming.pop().is_none() {
+                break;
+            }
+            sent += 1;
+        }
+        assert_eq!(sent, 1000);
+        assert_eq!(upcoming.read_bytes, 0);
     }
 
     #[test]

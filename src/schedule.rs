@@ -72,7 +72,7 @@ where
 }
 
 /// Bytes counted for a held message.
-fn size(message: &Message) -> usize {
+pub(crate) fn size(message: &Message) -> usize {
     size_of::<Message>() + message.data.len()
 }
 
