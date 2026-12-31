@@ -41,7 +41,9 @@ Entry point and core replay logic:
 
 - MCAP file memory-mapping and parsing
 - The replay loop: waiting for each message, shifting its times and publishing it
-- Decoding ahead: the next video message is decoded as soon as a picture was published, and the picture that comes out is held until the playback time of its stamp. A picture whose stamp is newer than the log time of its message, or more than two seconds older, is due with the message
+- Decoding ahead: the next video message is decoded as soon as a picture was published, and the picture that comes out is held until the playback time of its stamp. A picture is due at most two seconds before its message, and with the message when its stamp is newer than the log time of the message or more than ten seconds older
+- The clock of a loop starts with the first picture when that is due before the first message
+- While no picture is ready, each video message leads to one more decode call. So does every other message when no video was within reach before
 - `CameraFrame` synthesis from decoded video
 - Tracy profiler integration
 
@@ -79,11 +81,11 @@ Puts the messages in the order of their playback times while the file is read. A
 
 ### upcoming.rs
 
-Reads up to two seconds of playback time, or about 64 MiB of messages, ahead of the next message to send, and yields the video messages in it early.
+Reads up to two seconds of playback time, or about 64 MiB of messages, ahead of the next message to send, and yields the video messages in it early. These messages are held in addition to those in `schedule.rs`, so both together hold up to about 128 MiB.
 
 ### handles.rs
 
-The four file descriptors under which decoded H.264 pictures are published in turn. Each is made to refer to the buffer of the next picture with `dup3`. A receiver that counts the descriptors gets the number of pictures after which a descriptor is used again, whatever the number of buffers in the decoder.
+The file descriptors under which decoded H.264 pictures are published in turn, one more than the pictures that are kept from the decoder. Each is made to refer to the buffer of the next picture with `dup3`. A receiver that counts the descriptors gets the number of pictures after which a descriptor is used again, whatever the number of buffers in the decoder.
 
 ### restamp.rs
 
@@ -112,7 +114,11 @@ H.264 and JPEG decoding:
     - Early when pictures were lost before the decoder returned its first one: by as many, and by the messages that were ignored in between. The stamp is never from more pictures back than the decoder can hold
     - Late by the other pictures, after a message with several pictures, which counts as one, while they are in the decoder. The next loop then starts with as many pictures of the previous one, which have stamps of the new loop or are dropped when it has none yet
     - That of another picture, for a picture that the decoder returns again or out of order in a damaged stretch of the video
-- The buffers of the last three published pictures are kept from the decoder. With one picture ready to be published, that leaves four of the eight picture buffers of the V4L2 decoder for decoding
+- The buffers of the last published pictures are kept from the decoder:
+    - V4L2 has eight picture buffers and three are kept, which leaves five while a picture is decoded and four once one is ready to be published
+    - Hantro allocates two buffers more than the decoder asks for, and two are kept, which leaves as many as it asks for while a picture is decoded
+- The decoder gets the oldest kept buffer back when it takes three messages in a row without returning a picture, and with each further one, or when it fails to take data for 100 ms. When it then returns a picture without a key frame in between, fewer are kept from then on, at least one, also by a decoder that replaces it. With a key frame in between, the number stays
+- A kept buffer is not given back when the decoder has replaced its buffers, for example for another picture size. It is recognised by the inode of the buffer. The Hantro library leaves its old buffers open, so there they are given back. When the decoder is closed, it is stopped before the kept buffers are freed
 - Transient OUTPUT-queue backpressure retries
 - JPEG decode through `edgefirst-codec` into a pre-allocated NV12 dma-buf ring
 

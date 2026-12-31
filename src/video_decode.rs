@@ -12,15 +12,16 @@
 //! a pre-allocated NV12 dma-buf tensor ring — no host-side intermediate,
 //! no memcpy.
 
-use crate::handles::HANDLES;
 use edgefirst_codec::{peek_info, DecodeOptions, ImageDecoder, ImageLoad};
 use edgefirst_hal::image::ImageProcessor;
 use edgefirst_hal::tensor::{DType, PixelFormat, TensorDyn};
 use edgefirst_schemas::builtin_interfaces::Time;
 use log::{error, info, trace, warn};
+use nix::sys::stat::fstat;
 use std::{
     collections::VecDeque,
     error::Error,
+    os::fd::BorrowedFd,
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -30,8 +31,12 @@ use videostream::frame::Frame;
 
 const JPEG_RING_DEPTH: usize = 4;
 
-/// Published pictures whose buffers the H.264 decoder does not get back yet.
-const KEPT: usize = HANDLES - 1;
+/// Messages with a picture that the decoder takes in a row without returning
+/// one before it gets a kept buffer back.
+const STARVED_AFTER: usize = 3;
+
+/// Time that the decoder fails to take data before it gets a kept buffer back.
+const STALLED_AFTER: Duration = Duration::from_millis(100);
 
 /// What is known about a picture from its video message.
 #[derive(Debug, Clone, Copy)]
@@ -50,9 +55,43 @@ pub struct Picture {
     pub frame_id: String,
 }
 
-/// The frames are dropped before the decoder that they belong to.
+/// A published frame that the decoder does not get back yet.
+struct Kept {
+    frame: Frame,
+    inode: Option<u64>,
+}
+
+impl Kept {
+    fn new(frame: Frame) -> Self {
+        let inode = inode(&frame);
+        Self { frame, inode }
+    }
+
+    /// Gives the buffer back to the decoder, unless the decoder has replaced
+    /// its buffers.
+    fn release(self) {
+        if self.inode != inode(&self.frame) {
+            std::mem::forget(self.frame);
+        }
+    }
+}
+
+/// Inode of the buffer that the descriptor of `frame` refers to.
+fn inode(frame: &Frame) -> Option<u64> {
+    let fd = frame.handle().ok().filter(|fd| *fd >= 0)?;
+    // SAFETY: the descriptor is only used for one call that fails when it is
+    // closed.
+    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+    fstat(fd).ok().map(|stat| stat.st_ino)
+}
+
 pub struct VideoDecoder {
-    kept: VecDeque<Frame>,
+    kept: VecDeque<Kept>,
+    max_kept: usize,
+    /// Kept buffers that the decoder got back since it last returned a picture.
+    released: usize,
+    /// Whether a key frame was sent since a message without a picture returned.
+    had_key_frame: bool,
     decoder: Decoder,
     last_data: Vec<u8>,
     /// Messages ignored in this pass while waiting for a key frame.
@@ -64,11 +103,24 @@ pub struct VideoDecoder {
     pub frame_count: usize,
 }
 
+impl Drop for VideoDecoder {
+    /// Leaves the kept buffers to be freed with the decoder.
+    fn drop(&mut self) {
+        for kept in self.kept.drain(..) {
+            std::mem::forget(kept.frame);
+        }
+    }
+}
+
 impl VideoDecoder {
-    /// Opens the H.264 decoder of `backend`.
-    pub fn new(backend: CodecBackend) -> Result<Self, Box<dyn Error>> {
+    /// Opens the H.264 decoder of `backend`, which does not write to the
+    /// buffers of the last `max_kept` pictures given to [`Self::keep`].
+    pub fn new(backend: CodecBackend, max_kept: usize) -> Result<Self, Box<dyn Error>> {
         Ok(VideoDecoder {
             kept: VecDeque::new(),
+            max_kept,
+            released: 0,
+            had_key_frame: false,
             decoder: Decoder::create_ex(DecoderCodec::H264, 30, backend)?,
             last_data: Vec::new(),
             ignored: 0,
@@ -80,13 +132,46 @@ impl VideoDecoder {
         })
     }
 
+    /// Number of pictures that are kept. It gets smaller, down to 1, when the
+    /// decoder needs their buffers.
+    pub fn max_kept(&self) -> usize {
+        self.max_kept
+    }
+
     /// Keeps a published `frame` of this decoder, so that its buffer is not
-    /// written to until [`KEPT`] more are published.
+    /// written to until [`Self::max_kept`] more are published, or until the
+    /// decoder stops for want of buffers.
     pub fn keep(&mut self, frame: Frame) {
-        self.kept.push_back(frame);
-        while self.kept.len() > KEPT {
-            self.kept.pop_front();
+        self.kept.push_back(Kept::new(frame));
+        while self.kept.len() > self.max_kept {
+            if let Some(kept) = self.kept.pop_front() {
+                kept.release();
+            }
         }
+    }
+
+    fn release_oldest(&mut self) {
+        if let Some(kept) = self.kept.pop_front() {
+            kept.release();
+            self.released += 1;
+        }
+    }
+
+    /// Keeps fewer pictures when the decoder went on after it got buffers back,
+    /// without a key frame in between.
+    fn resume(&mut self) {
+        let released = std::mem::take(&mut self.released);
+        let had_key_frame = std::mem::take(&mut self.had_key_frame);
+        let max_kept = self.max_kept.saturating_sub(released).max(1);
+        if had_key_frame || max_kept == self.max_kept {
+            return;
+        }
+        warn!(
+            "The video decoder needs more buffers: published pictures stay intact for {max_kept} \
+             more instead of {}, so a model has less time to read them",
+            self.max_kept
+        );
+        self.max_kept = max_kept;
     }
 
     /// Drops input that was not decoded and pictures that were not returned,
@@ -94,6 +179,8 @@ impl VideoDecoder {
     pub fn start_pass(&mut self) {
         self.pictures.start_pass();
         self.last_data.clear();
+        self.released = 0;
+        self.had_key_frame = false;
         self.ignored = 0;
         self.needs_key_frame = true;
     }
@@ -182,6 +269,9 @@ impl VideoDecoder {
             return Ok(None);
         }
         let frame = self.decode(data, origin)?;
+        if frame.is_none() && self.pictures.silence() >= STARVED_AFTER {
+            self.release_oldest();
+        }
         if self.pictures.is_silent() {
             if self.pictures.pause() {
                 warn!("The video decoder returned nothing, waiting for the next key frame");
@@ -214,6 +304,10 @@ impl VideoDecoder {
             return Ok(None);
         }
         self.needs_key_frame = false;
+        let is_waiting = self.pictures.silence() > 0 || self.pictures.is_paused();
+        if is_waiting && starts_decoding(data) {
+            self.had_key_frame = true;
+        }
         if has_picture(data) {
             self.pictures.add(origin);
         }
@@ -221,6 +315,7 @@ impl VideoDecoder {
         let mut consumed = 0;
         let mut retries = 0;
         let mut progress = Instant::now();
+        let mut released = progress;
 
         while consumed < self.last_data.len() {
             let slice = &self.last_data[consumed..];
@@ -232,6 +327,7 @@ impl VideoDecoder {
                     }
                     retries = 0;
                     progress = Instant::now();
+                    released = progress;
                     trace!(
                         "decode_frame consumed {used} ({consumed}/{})",
                         self.last_data.len()
@@ -245,6 +341,7 @@ impl VideoDecoder {
 
                     if let Some(f) = frame {
                         self.frame_count += 1;
+                        self.resume();
                         let Some(origin) = self.pictures.returned() else {
                             continue;
                         };
@@ -263,6 +360,10 @@ impl VideoDecoder {
                         warn!("Persistent decoder error after {retries} retries: {e:?}");
                         self.has_failed = true;
                         return Err(Box::new(e));
+                    }
+                    if released.elapsed() >= STALLED_AFTER {
+                        self.release_oldest();
+                        released = Instant::now();
                     }
                     sleep(RETRY_SLEEP);
                 }
@@ -283,6 +384,15 @@ fn most_held(backend: CodecBackend) -> usize {
     match backend {
         CodecBackend::Hantro => HANTRO_PICTURE_BUFFERS,
         _ => V4L2_INPUT_BUFFERS + V4L2_PICTURE_BUFFERS,
+    }
+}
+
+/// Published pictures that are kept intact at first. The Hantro library has two
+/// buffers more than the decoder asks for.
+pub fn most_kept(backend: CodecBackend) -> usize {
+    match backend {
+        CodecBackend::Hantro => 2,
+        _ => 3,
     }
 }
 
@@ -357,6 +467,11 @@ impl<T: Copy> Pictures<T> {
 
     fn waiting(&self) -> usize {
         self.unsent + self.sent
+    }
+
+    /// Pictures added since one was returned or a pause started.
+    fn silence(&self) -> usize {
+        self.silence
     }
 
     /// Whether nothing was returned for more pictures than the decoder holds.

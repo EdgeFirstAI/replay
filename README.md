@@ -135,7 +135,12 @@ The video must be an Annex B stream, where each NAL unit follows a start code. A
 
 No video device is opened when the replayed topics hold no H.264 video, or with `--list`.
 
-Pictures are decoded ahead of time. Each is published at the playback time of its stamp, before its video message, when the stamp is at most two seconds older than the log time of that message, and together with its video message otherwise. Before a loop starts, video from its first two seconds is decoded until the first picture is ready. Published pictures use four file descriptors in turn, and the buffer of a picture is not written to until three more pictures are published.
+Pictures are decoded ahead of time. Each is published at the playback time of its stamp, before its video message. A picture whose stamp is more than two seconds older than the log time of its message is published two seconds before the message. One whose stamp is newer than that log time, or more than ten seconds older, is published together with its message. Before a loop starts, video from its first two seconds is decoded until the first picture is ready, and the loop starts with that picture when it is due before the first message. When the video pauses for more than two seconds, the pictures that are still in the decoder come out late, near the end of the pause.
+
+Published pictures use four file descriptors in turn, and the buffer of a picture is not written to until three more pictures are published. With the Hantro library it is three descriptors and two more pictures. The exceptions are:
+
+- When the decoder stops because it needs more buffers, it gets the oldest ones back. From then on fewer pictures stay intact, at least one, under one descriptor more than that, and replay logs a warning. A model that counted the descriptors before takes about two seconds to count again.
+- When the stamp of a picture is earlier than the one before it, the pictures before it stay intact for a shorter time than the gaps between their stamps suggest.
 
 ### Running a model on a recording
 
@@ -146,11 +151,12 @@ sudo systemctl start model
 sudo edgefirst-replay recording.mcap --system --restamp --ignore-topics "model/**"
 ```
 
-- `--restamp` is required. The model skips pictures whose stamps are not current.
+- `--restamp` is required. The model skips pictures whose stamps are too old.
 - `--ignore-topics "model/**"` leaves out the recorded results, so that only the running model publishes them.
 - `--system` stops the camera service, which would publish on `camera/frame` as well, and the services that publish the other replayed topics. It does not stop the model service, because its topics are ignored. It does not start it either.
 - Start the model before replay: its unit starts the camera service as well, which `--system` then stops. To change the model during a replay, restart it with `sudo systemctl restart --job-mode=ignore-dependencies model`, which leaves the camera service stopped.
-- Keep the default `--replay-speed`. At other speeds the stamps drift from the current time.
+- Keep the default `--replay-speed`. At speeds above 1 the stamps run ahead of the current time, so the model skips nothing, and pictures can be overwritten while it reads them. At speeds below 1 the stamps fall behind, and the model skips the pictures.
+- A clock step in the recording ends this for the rest of the loop. After a step back, the model skips every picture. After a step forward or a pause that is shortened, the stamps are ahead of the current time, and the model no longer skips pictures that are too old: when it is slow, it can read a picture that was overwritten. Replay logs a warning when it starts.
 - The recorded results of other services were made with the recorded model. To run fusion on the new results, start it before replay as well and use `--ignore-topics "model/** fusion/**"`.
 - The recording needs H.264 video, with stamps from the same clock as its log times.
 
@@ -232,7 +238,7 @@ Holding these topics back does not stop a running controller from acting on the 
 
 ### Timing
 
-Recorded messages are sent in the order of their log times, with the gaps they were recorded with, divided by `--replay-speed`. Recorders can write a message after others that were logged later, so replay reads ahead and holds up to 64 MiB of messages to put them in order. When that is not enough, a message that is found too late is sent at once. The messages of one topic are always sent in the order they were written.
+Recorded messages are sent in the order of their log times, with the gaps they were recorded with, divided by `--replay-speed`. Recorders can write a message after others that were logged later, so replay reads ahead and holds up to 64 MiB of messages to put them in order. When that is not enough, a message that is found too late is sent at once. Up to 64 MiB more are held to decode video ahead of time. The messages of one topic are always sent in the order they were written.
 
 Steps of the recorder's clock that are described by `clock_step` records are taken out. Any other pause is shortened to one typical interval of the topic that ends it when it is longer than 60 s and also longer than ten of these intervals, where the typical interval is the median gap between the messages of that topic. Every pause of up to 60 s plays as recorded, also when it is a step of the clock without a `clock_step` record.
 
@@ -246,7 +252,7 @@ Samples are sent with Zenoh's default congestion control, which drops them when 
 
 Each sample carries the recorded publish time as its Zenoh timestamp, or the log time when no publish time was recorded, so recording a replay keeps the original acquisition times.
 
-With `--restamp`, the stamps in the CDR messages and every sample timestamp are shifted by one amount, which makes the first published message current and keeps the gaps between stamps. Clock steps and shortened pauses change when messages are sent, not the amount: after a step of an hour forward, stamps are an hour ahead of the current time for the rest of the loop, and after a step back they are an hour behind it. Each loop uses a new amount. With a `--replay-speed` other than 1, stamps drift from the current time as the loop goes on, because their gaps are not scaled.
+With `--restamp`, the stamps in the CDR messages and every sample timestamp are shifted by one amount, which makes the first published message or picture current and keeps the gaps between stamps. Clock steps and shortened pauses change when messages are sent, not the amount: after a step of an hour forward, stamps are an hour ahead of the current time for the rest of the loop, and after a step back they are an hour behind it. Each loop uses a new amount. With a `--replay-speed` other than 1, stamps drift from the current time as the loop goes on, because their gaps are not scaled.
 
 What `--restamp` shifts in a message:
 

@@ -214,7 +214,7 @@ Synthesize `edgefirst_msgs/msg/CameraFrame` to match camera 4.x:
 
 - Publish a picture at the playback time of its stamp
 - Take each `handle` for an H.264 picture from `Handles`, not from the decoder's frame
-- Pass each published frame to `VideoDecoder::keep`, which holds its buffer for three more pictures
+- Pass each published frame to `VideoDecoder::keep`, which holds its buffer for `max_kept` more pictures. The number of handles is one more than that
 - `--system` must not stop a service whose topics are all ignored
 
 ### Topics That Command the Robot

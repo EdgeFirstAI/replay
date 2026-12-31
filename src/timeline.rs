@@ -131,6 +131,11 @@ impl<'a> Timeline<'a> {
         })
     }
 
+    /// Whether the messages are sent with the gaps between their log times.
+    pub fn keeps_log_gaps(&self) -> bool {
+        self.steps.is_empty() && self.pauses.is_empty()
+    }
+
     /// Playback times for one pass through the recording.
     pub fn times(&self) -> McapResult<Times<'_>> {
         Ok(Times::new(

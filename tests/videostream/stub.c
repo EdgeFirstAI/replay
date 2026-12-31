@@ -15,12 +15,16 @@
 // STUB_LOSE:         picture that is never returned
 // STUB_LOSE_EVERY:   pictures divisible by this number are never returned
 // STUB_SKIP_FROM:    picture from which none is returned until a key frame
+// STUB_BUFFERS:      number of buffers instead of eight
+// STUB_RESIZE_AT:    picture before which the buffers are replaced by new ones
 // STUB_SILENT:       the first decoder returns no pictures
 //
 // The width of a picture is the byte before the last one of its data. It is
 // also written to the buffer of the picture, which is the first free one of
-// eight. A buffer is free again when its frame is released. Pictures wait for a
-// free buffer, and are not returned before they have one.
+// eight. A buffer is free again when a frame with its number is released, which
+// is written to the log. Pictures wait for a free buffer, and are not returned
+// before they have one. While the first picture waits, calls take 100 ms and fail
+// when four pictures wait. With the Hantro backend they take no data instead.
 
 #define _GNU_SOURCE
 #include <stddef.h>
@@ -33,14 +37,17 @@
 
 #define MAX_PICTURES 256
 #define BUFFERS 8
+#define INPUTS 4
 
 struct picture {
     int width;
     int buffer;
+    int handle;
 };
 
 static int decoder;
 static int created;
+static int is_hantro;
 static int calls;
 static int has_key_frame;
 static struct picture pictures[MAX_PICTURES];
@@ -57,6 +64,22 @@ setting(const char* name)
 {
     const char* value = getenv(name);
     return value ? atoi(value) : 0;
+}
+
+static int
+buffer_count(void)
+{
+    return getenv("STUB_BUFFERS") ? setting("STUB_BUFFERS") : BUFFERS;
+}
+
+static void
+replace_buffers(void)
+{
+    for (int i = 0; i < BUFFERS; i++) {
+        if (buffers[i]) { close(buffers[i]); }
+        buffers[i] = memfd_create("picture", MFD_CLOEXEC);
+        is_used[i] = 0;
+    }
 }
 
 static void
@@ -77,12 +100,10 @@ vsl_decoder_create_ex(uint32_t codec, int fps, uint32_t backend)
     if (created++ < setting("STUB_CREATE_FAILS")) { return NULL; }
     usleep(1500 * 1000);
     calls         = 0;
+    is_hantro     = backend == 1;
     has_key_frame = 0;
     first_picture = end_decoded = end_picture = end_released = 0;
-    for (int i = 0; i < BUFFERS; i++) {
-        if (!buffers[i]) { buffers[i] = memfd_create("picture", MFD_CLOEXEC); }
-        is_used[i] = 0;
-    }
+    replace_buffers();
     return &decoder;
 }
 
@@ -113,11 +134,12 @@ kind_of(const uint8_t* bytes, unsigned int length)
 static void
 decode_waiting(void)
 {
-    for (int i = 0; i < BUFFERS && end_decoded < end_picture; i++) {
+    for (int i = 0; i < buffer_count() && end_decoded < end_picture; i++) {
         if (is_used[i]) { continue; }
         struct picture* picture = &pictures[end_decoded++ % MAX_PICTURES];
         uint8_t         width   = picture->width;
         picture->buffer         = i;
+        picture->handle         = buffers[i];
         is_used[i]              = 1;
         if (pwrite(buffers[i], &width, 1, 0) != 1) { abort(); }
     }
@@ -138,6 +160,10 @@ take(const uint8_t* bytes, unsigned int length)
         if (!strcmp(kind, "key")) { end_released = end_picture; }
         if (!strcmp(kind, "key") || !strcmp(kind, "delta")) {
             int picture = bytes[end - 2];
+            if (getenv("STUB_RESIZE_AT") &&
+                picture == setting("STUB_RESIZE_AT")) {
+                replace_buffers();
+            }
             if (!is_lost(picture, kind)) {
                 pictures[end_picture++ % MAX_PICTURES].width = picture;
             }
@@ -182,12 +208,21 @@ vsl_decode_frame(void*         dec,
         *frame = &pictures[first_picture++ % MAX_PICTURES];
         return 4;
     }
+    int waiting = first_picture == end_decoded ? end_picture - end_decoded : 0;
+    if (is_hantro && waiting > 0) { return 0; }
+    if (waiting >= INPUTS) {
+        usleep(100 * 1000);
+        return 1;
+    }
     *used = bytes[length - 1] == 0xEE ? length - 1 : length;
 
     if (created == 1 && setting("STUB_SILENT")) { return 0; }
     take(bytes, length);
     decode_waiting();
-    if (first_picture == end_decoded) { return 0; }
+    if (first_picture == end_decoded) {
+        if (end_decoded < end_picture) { usleep(100 * 1000); }
+        return 0;
+    }
     if (end_picture - first_picture <= held &&
         !(ready_first && first_picture < end_released)) {
         return 0;
@@ -207,14 +242,16 @@ vsl_decoder_release(void* dec)
 void
 vsl_frame_release(void* frame)
 {
-    is_used[((struct picture*) frame)->buffer] = 0;
+    int buffer = ((struct picture*) frame)->buffer;
+    write_log("return", "-", buffer);
+    is_used[buffer] = 0;
     decode_waiting();
 }
 
 int
 vsl_frame_handle(const void* frame)
 {
-    return buffers[((const struct picture*) frame)->buffer];
+    return ((const struct picture*) frame)->handle;
 }
 
 int

@@ -63,7 +63,7 @@ use tracing::{info_span, instrument};
 use tracing_subscriber::{layer::SubscriberExt as _, reload, Layer as _, Registry};
 use tracy_client::{frame_mark, secondary_frame_mark};
 use upcoming::{Item, Upcoming, AHEAD};
-use video_decode::{JpegStream, Origin, Picture, VideoDecoder};
+use video_decode::{most_kept, JpegStream, Origin, Picture, VideoDecoder};
 use video_device::{DecoderDevice, SystemDevices};
 use videostream::{decoder::CodecBackend, frame::Frame};
 use zenoh::{bytes::Encoding, key_expr::OwnedKeyExpr, time::TimestampId, Session, Wait};
@@ -71,6 +71,8 @@ use zenoh::{bytes::Encoding, key_expr::OwnedKeyExpr, time::TimestampId, Session,
 const SCHEMA_DMA_BUFFER: &str = "edgefirst_msgs/msg/DmaBuffer";
 const SCHEMA_CAMERA_FRAME: &str = "edgefirst_msgs/msg/CameraFrame";
 const SCHEMA_COMPRESSED_VIDEO: &str = "foxglove_msgs/msg/CompressedVideo";
+/// Longest time from a stamp to its log time on the same clock.
+const MAX_AGE: Duration = Duration::from_secs(10);
 /// Environment variable with the V4L2 device that libvideostream decodes with.
 const DECODER_DEVICE: &str = "VSL_V4L2_DECODER_DEV";
 /// Environment variable with the backend of libvideostream.
@@ -406,8 +408,8 @@ unsafe fn use_decoder_device(device: DecoderDevice) -> CodecBackend {
     }
 }
 
-fn open_decoder(backend: CodecBackend) -> Option<VideoDecoder> {
-    VideoDecoder::new(backend)
+fn open_decoder(backend: CodecBackend, max_kept: usize) -> Option<VideoDecoder> {
+    VideoDecoder::new(backend, max_kept)
         .inspect_err(|e| {
             error!("Could not open video decoder, H.264 is published without pictures in this loop: {e}");
         })
@@ -432,6 +434,13 @@ fn replay(
 ) -> Result<(), Box<dyn Error>> {
     let published = |topic: &str| selection.publish.contains_key(topic);
     let timeline = Timeline::read(data, summary, &published)?;
+    if args.restamp && !timeline.keeps_log_gaps() {
+        warn!(
+            "The recording has a clock step or a pause that is shortened. After it, the stamps \
+             of --restamp are not current, and a running model skips pictures or reads ones that \
+             are too old"
+        );
+    }
     let timestamp_id = TimestampId::from(session.zid());
     let src_pid = process::id();
     let mut restamper = Restamper::default();
@@ -450,6 +459,7 @@ fn replay(
     };
 
     let mut video_decoder: Option<VideoDecoder> = None;
+    let mut max_kept = backend.map_or(0, most_kept);
 
     loop {
         info!("Replaying MCAP file {:?}", args.mcap);
@@ -464,7 +474,7 @@ fn replay(
         }
         match &mut video_decoder {
             Some(decoder) => decoder.start_pass(),
-            None => video_decoder = backend.and_then(open_decoder),
+            None => video_decoder = backend.and_then(|b| open_decoder(b, max_kept)),
         }
 
         let mut has_h264 = false;
@@ -481,6 +491,7 @@ fn replay(
         let mut upcoming = Upcoming::new(messages, is_compressed_video);
 
         let mut ready: Option<Picture> = None;
+        let mut has_video_ahead = false;
         if let Some(decoder) = &mut video_decoder {
             while ready.is_none() && run.load(Ordering::Relaxed) {
                 match decode_next(decoder, &mut upcoming) {
@@ -502,7 +513,10 @@ fn replay(
             }
 
             let due = *due;
-            let start = first.get_or_insert_with(|| Start::now(due, message.log_time));
+            let start = first.get_or_insert_with(|| {
+                let picture = ready.as_ref().map_or(due, |picture| picture.origin.due);
+                Start::now(due, message.log_time, picture)
+            });
             let restamp_offset = if args.restamp {
                 start.restamp_offset
             } else {
@@ -531,11 +545,15 @@ fn replay(
                     );
                     args.tracy.then(|| secondary_frame_mark!("h264"));
                     decoder.keep(picture.frame);
-                    ready = decode_next(decoder, &mut upcoming).flatten();
+                    let next = decode_next(decoder, &mut upcoming);
+                    has_video_ahead = next.is_some();
+                    ready = next.flatten();
                     continue;
                 }
-                if ready.is_none() && schema == SCHEMA_COMPRESSED_VIDEO {
-                    ready = decode_next(decoder, &mut upcoming).flatten();
+                if ready.is_none() && (!has_video_ahead || schema == SCHEMA_COMPRESSED_VIDEO) {
+                    let next = decode_next(decoder, &mut upcoming);
+                    has_video_ahead = next.is_some();
+                    ready = next.flatten();
                     if ready.is_some() {
                         continue;
                     }
@@ -593,6 +611,7 @@ fn replay(
         }
 
         if let Some(decoder) = &video_decoder {
+            max_kept = decoder.max_kept();
             decoder.end_pass();
         }
         if first.is_none() {
@@ -616,17 +635,21 @@ fn is_compressed_video(message: &Message) -> bool {
 
 /// Start of one pass through a recording.
 struct Start {
-    /// Playback time of the message sent first.
+    /// Playback time of the message or picture sent first.
     due: i128,
     instant: Instant,
-    /// Nanoseconds from the log time of that message to the current time.
+    /// Nanoseconds from the log time of a message sent at that playback time to
+    /// the current time.
     restamp_offset: i64,
 }
 
 impl Start {
-    fn now(due: i128, log_time: u64) -> Self {
+    /// Starts with the message that is due at `due`, or with a picture that is
+    /// due earlier.
+    fn now(due: i128, log_time: u64, picture: i128) -> Self {
+        let log_time = log_time.saturating_sub(timeline::offset(picture, due));
         Self {
-            due,
+            due: due.min(picture),
             instant: Instant::now(),
             restamp_offset: offset_between(log_time, unix_nanos(SystemTime::now())),
         }
@@ -675,15 +698,15 @@ fn decode_next<I: Iterator<Item = Item>>(
 }
 
 /// When to publish the picture of a video message that is due at `due`: at the
-/// playback time of its `stamp`, or with the message when that is not within
-/// [`AHEAD`] before it.
+/// playback time of its `stamp`, but at most [`AHEAD`] before the message, or
+/// with the message when the stamp is later or more than [`MAX_AGE`] earlier.
 fn origin_of(due: i128, message: &Message, stamp: Time) -> Origin {
     let nanos = i128::from(stamp.sec) * 1_000_000_000 + i128::from(stamp.nanosec);
     let age = i128::from(message.log_time) - nanos;
     let age = u64::try_from(age)
         .ok()
-        .filter(|age| u128::from(*age) <= AHEAD.as_nanos())
-        .unwrap_or(0);
+        .filter(|age| Duration::from_nanos(*age) <= MAX_AGE)
+        .map_or(0, |age| age.min(AHEAD.as_nanos() as u64));
     let time = match message.publish_time {
         0 => message.log_time,
         time => time,
@@ -720,6 +743,7 @@ fn publish_picture(
         frame_id,
         src_pid,
         handles,
+        decoder.max_kept() + 1,
         frame_seq,
         frame_cdr,
         &args.dma_topic,
@@ -818,6 +842,7 @@ fn publish_frame_camera(
     frame_id: &str,
     pid: u32,
     handles: &mut Handles,
+    count: usize,
     seq: &mut u64,
     cdr: &mut Vec<u8>,
     topic: &str,
@@ -836,7 +861,7 @@ fn publish_frame_camera(
         )
     })?;
     let length = dma_buffer_length(format, stride, height)?;
-    let fd = handles.assign(buffer)?;
+    let fd = handles.assign(buffer, count)?;
 
     publish_camera_frame(
         stamp, frame_id, pid, fd, width, height, stride, format, length, seq, cdr, topic, output,
@@ -1623,6 +1648,35 @@ mod tests {
                 assert_eq!(stamp_of(&sample.payload().to_bytes()), expected);
                 assert_eq!(timestamp_nanos(sample), expected);
             }
+        }
+    }
+
+    #[test]
+    fn restamping_a_recording_with_a_clock_step_or_a_long_pause_logs_one_warning() {
+        for (step, pause, options, expected) in [
+            (3600 * SEC as i64, 0, &["--restamp", "--one-shot"][..], 1),
+            (-3600 * SEC as i64, 0, &["--restamp", "--one-shot"], 1),
+            (0, 3600 * SEC, &["--restamp", "--one-shot"], 1),
+            (0, 0, &["--restamp", "--one-shot"], 0),
+            (3600 * SEC as i64, 0, &["--one-shot"], 0),
+        ] {
+            let mut recording = Recording::new();
+            if step != 0 {
+                recording.metadata(clock_step_metadata(T0 + 225 * MS, step));
+            }
+            for i in 0..10 {
+                let mut log_time = T0 + i * 50 * MS;
+                if i >= 5 {
+                    log_time = log_time.strict_add_signed(step) + pause;
+                }
+                recording.json("/status", log_time, "{}");
+            }
+            let data = recording.finish();
+            let logged = warnings(|| {
+                received(&data, options);
+            });
+            let about = logged.iter().filter(|m| m.contains("not current"));
+            assert_eq!(about.count(), expected, "{step} {pause} {options:?}");
         }
     }
 
