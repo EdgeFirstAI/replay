@@ -185,6 +185,8 @@ src/
 ├── main.rs            # Entry point, replay loop, CameraFrame publishing
 ├── topics.rs          # Topic names, filters, topics that command the robot
 ├── timeline.rs        # Playback times, clock steps, long gaps
+├── upcoming.rs        # Messages read ahead, for decoding video early
+├── handles.rs         # File descriptors of the published H.264 pictures
 ├── restamp.rs         # Shifts the times inside CDR messages
 ├── output.rs          # Zenoh put with recorded encoding and time
 ├── image_publish.rs   # Optional HAL RGBA sensor_msgs/Image side channel
@@ -205,6 +207,15 @@ Synthesize `edgefirst_msgs/msg/CameraFrame` to match camera 4.x:
 - Single-plane contiguous dma-buf (`handle` is the fd, not an index)
 - Skip recorded `DmaBuffer` and `CameraFrame` — fds are process-local
 - Default topic is `camera/frame` (`--dma-topic`)
+
+### Running a Model on a Recording
+
+`edgefirst-replay recording.mcap --system --restamp --ignore-topics "model/**"` feeds a running model service. The service counts the different `handle` values and skips a picture that is older than about that number of frame periods, less 1.25. For that:
+
+- Publish a picture at the playback time of its stamp
+- Take each `handle` for an H.264 picture from `Handles`, not from the decoder's frame
+- Pass each published frame to `VideoDecoder::keep`, which holds its buffer for three more pictures
+- `--system` must not stop a service whose topics are all ignored
 
 ### Topics That Command the Robot
 

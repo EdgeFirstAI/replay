@@ -12,6 +12,7 @@
 //! a pre-allocated NV12 dma-buf tensor ring — no host-side intermediate,
 //! no memcpy.
 
+use crate::handles::HANDLES;
 use edgefirst_codec::{peek_info, DecodeOptions, ImageDecoder, ImageLoad};
 use edgefirst_hal::image::ImageProcessor;
 use edgefirst_hal::tensor::{DType, PixelFormat, TensorDyn};
@@ -29,14 +30,36 @@ use videostream::frame::Frame;
 
 const JPEG_RING_DEPTH: usize = 4;
 
+/// Published pictures whose buffers the H.264 decoder does not get back yet.
+const KEPT: usize = HANDLES - 1;
+
+/// What is known about a picture from its video message.
+#[derive(Debug, Clone, Copy)]
+pub struct Origin {
+    pub stamp: Time,
+    /// Playback time at which the picture is published.
+    pub due: i128,
+    /// Recorded time of the picture, in nanoseconds since the UNIX epoch.
+    pub time: u64,
+}
+
+/// A decoded picture that was not published yet.
+pub struct Picture {
+    pub frame: Frame,
+    pub origin: Origin,
+    pub frame_id: String,
+}
+
+/// The frames are dropped before the decoder that they belong to.
 pub struct VideoDecoder {
+    kept: VecDeque<Frame>,
     decoder: Decoder,
     last_data: Vec<u8>,
     /// Messages ignored in this pass while waiting for a key frame.
     ignored: usize,
     needs_key_frame: bool,
     has_failed: bool,
-    pictures: Pictures,
+    pictures: Pictures<Origin>,
     visible_logged: bool,
     pub frame_count: usize,
 }
@@ -45,6 +68,7 @@ impl VideoDecoder {
     /// Opens the H.264 decoder of `backend`.
     pub fn new(backend: CodecBackend) -> Result<Self, Box<dyn Error>> {
         Ok(VideoDecoder {
+            kept: VecDeque::new(),
             decoder: Decoder::create_ex(DecoderCodec::H264, 30, backend)?,
             last_data: Vec::new(),
             ignored: 0,
@@ -54,6 +78,15 @@ impl VideoDecoder {
             visible_logged: false,
             frame_count: 0,
         })
+    }
+
+    /// Keeps a published `frame` of this decoder, so that its buffer is not
+    /// written to until [`KEPT`] more are published.
+    pub fn keep(&mut self, frame: Frame) {
+        self.kept.push_back(frame);
+        while self.kept.len() > KEPT {
+            self.kept.pop_front();
+        }
     }
 
     /// Drops input that was not decoded and pictures that were not returned,
@@ -96,13 +129,13 @@ impl VideoDecoder {
         Ok(self.decoder.crop()?)
     }
 
-    /// Decode one H264 message with `stamp` and return the next NV12 frame, if
-    /// any, with its stamp. There is none before the first key frame of a pass,
-    /// or after a failure.
+    /// Decode one H264 message with `origin` and return the next NV12 picture,
+    /// if any, with its origin. There is none before the first key frame of a
+    /// pass, or after a failure.
     ///
-    /// The stamp is that of the message as many pictures back as the decoder
+    /// The origin is that of the message as many pictures back as the decoder
     /// held when it held the fewest, not counting pictures of an earlier pass.
-    /// It is the picture's own stamp, except that:
+    /// It is the picture's own, except that:
     ///
     /// - For a picture that was in the decoder when it lost others, it is late
     ///   by the lost ones.
@@ -123,8 +156,9 @@ impl VideoDecoder {
     /// The third and fourth last for as long as the decoder is used, and the
     /// second and fifth can. That can be the whole run.
     ///
-    /// The returned `Frame` borrows a slot from the VPU pool — keep it alive
-    /// across the publish call(s) so the receiver can still open its fd.
+    /// The `Frame` borrows a buffer from the VPU pool. The decoder can write to
+    /// the buffer once the frame is dropped: pass it to [`Self::keep`] when it
+    /// was published.
     ///
     /// When the decoder returns nothing for more messages than it can hold,
     /// messages are ignored until the next key frame. When it returns nothing
@@ -142,12 +176,12 @@ impl VideoDecoder {
     pub fn decode_h264_msg(
         &mut self,
         data: &[u8],
-        stamp: Time,
-    ) -> Result<Option<(Frame, Time)>, Box<dyn Error>> {
+        origin: Origin,
+    ) -> Result<Option<(Frame, Origin)>, Box<dyn Error>> {
         if self.has_failed {
             return Ok(None);
         }
-        let frame = self.decode(data, stamp)?;
+        let frame = self.decode(data, origin)?;
         if self.pictures.is_silent() {
             if self.pictures.pause() {
                 warn!("The video decoder returned nothing, waiting for the next key frame");
@@ -167,8 +201,8 @@ impl VideoDecoder {
     fn decode(
         &mut self,
         data: &[u8],
-        stamp: Time,
-    ) -> Result<Option<(Frame, Time)>, Box<dyn Error>> {
+        origin: Origin,
+    ) -> Result<Option<(Frame, Origin)>, Box<dyn Error>> {
         const MAX_RETRIES: usize = 20;
         const MAX_RETRY_TIME: Duration = Duration::from_secs(1);
         const RETRY_SLEEP: Duration = Duration::from_millis(5);
@@ -181,7 +215,7 @@ impl VideoDecoder {
         }
         self.needs_key_frame = false;
         if has_picture(data) {
-            self.pictures.add(stamp);
+            self.pictures.add(origin);
         }
         self.last_data.extend_from_slice(data);
         let mut consumed = 0;
@@ -211,11 +245,11 @@ impl VideoDecoder {
 
                     if let Some(f) = frame {
                         self.frame_count += 1;
-                        let Some(stamp) = self.pictures.returned() else {
+                        let Some(origin) = self.pictures.returned() else {
                             continue;
                         };
                         self.last_data.drain(..consumed);
-                        return Ok(Some((f, stamp)));
+                        return Ok(Some((f, origin)));
                     }
 
                     if used == 0 {
@@ -252,9 +286,9 @@ fn most_held(backend: CodecBackend) -> usize {
     }
 }
 
-/// Counts the pictures that the decoder has not returned, and finds the stamps
+/// Counts the pictures that the decoder has not returned, and finds the origins
 /// of those that it returns.
-struct Pictures {
+struct Pictures<T> {
     most_held: usize,
     /// Pictures in data that the decoder has not taken.
     unsent: usize,
@@ -264,14 +298,14 @@ struct Pictures {
     /// Pictures added since one was returned or a pause started.
     silence: usize,
     is_paused: bool,
-    /// Stamps of the last pictures added in this pass, without those dropped
+    /// Origins of the last pictures added in this pass, without those dropped
     /// unsent.
-    stamps: VecDeque<Time>,
+    origins: VecDeque<T>,
     /// Fewest pictures waiting after one was returned.
     lag: usize,
 }
 
-impl Pictures {
+impl<T: Copy> Pictures<T> {
     fn new(most_held: usize) -> Self {
         Self {
             most_held,
@@ -280,15 +314,15 @@ impl Pictures {
             old: 0,
             silence: 0,
             is_paused: false,
-            stamps: VecDeque::new(),
+            origins: VecDeque::new(),
             lag: most_held,
         }
     }
 
-    fn add(&mut self, stamp: Time) {
-        self.stamps.push_back(stamp);
-        if self.stamps.len() > self.most_held + 1 {
-            self.stamps.pop_front();
+    fn add(&mut self, origin: T) {
+        self.origins.push_back(origin);
+        if self.origins.len() > self.most_held + 1 {
+            self.origins.pop_front();
         }
         self.unsent += 1;
         self.silence += 1;
@@ -300,8 +334,8 @@ impl Pictures {
         self.unsent = 0;
     }
 
-    /// Counts a returned picture. Returns its stamp if it belongs to this pass.
-    fn returned(&mut self) -> Option<Time> {
+    /// Counts a returned picture. Returns its origin if it belongs to this pass.
+    fn returned(&mut self) -> Option<T> {
         self.silence = 0;
         self.is_paused = false;
         self.sent = self.sent.saturating_sub(1);
@@ -311,13 +345,13 @@ impl Pictures {
             return None;
         }
         self.lag = self.lag.min(self.waiting());
-        let newest = self.stamps.len().checked_sub(1)?;
-        Some(self.stamps[newest.saturating_sub(self.lag)])
+        let newest = self.origins.len().checked_sub(1)?;
+        Some(self.origins[newest.saturating_sub(self.lag)])
     }
 
     fn drop_unsent(&mut self) {
-        let sent = self.stamps.len().saturating_sub(self.unsent);
-        self.stamps.truncate(sent);
+        let sent = self.origins.len().saturating_sub(self.unsent);
+        self.origins.truncate(sent);
         self.unsent = 0;
     }
 
@@ -348,7 +382,7 @@ impl Pictures {
     }
 
     fn start_pass(&mut self) {
-        self.stamps.clear();
+        self.origins.clear();
         self.unsent = 0;
         self.silence = 0;
         self.is_paused = false;
@@ -550,7 +584,7 @@ mod tests {
             pictures.send();
             assert_eq!(pictures.returned(), Some(at(i - 12)));
         }
-        assert_eq!(pictures.stamps.len(), 13);
+        assert_eq!(pictures.origins.len(), 13);
     }
 
     #[test]

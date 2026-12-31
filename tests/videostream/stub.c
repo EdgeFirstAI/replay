@@ -17,23 +17,37 @@
 // STUB_SKIP_FROM:    picture from which none is returned until a key frame
 // STUB_SILENT:       the first decoder returns no pictures
 //
-// The width of a picture is the byte before the last one of its data.
+// The width of a picture is the byte before the last one of its data. It is
+// also written to the buffer of the picture, which is the first free one of
+// eight. A buffer is free again when its frame is released. Pictures wait for a
+// free buffer, and are not returned before they have one.
 
+#define _GNU_SOURCE
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #define MAX_PICTURES 256
+#define BUFFERS 8
+
+struct picture {
+    int width;
+    int buffer;
+};
 
 static int decoder;
 static int created;
 static int calls;
 static int has_key_frame;
-static int pictures[MAX_PICTURES];
+static struct picture pictures[MAX_PICTURES];
+static int buffers[BUFFERS];
+static int is_used[BUFFERS];
 static int first_picture;
+static int end_decoded;
 static int end_picture;
 static int end_released;
 static int held;
@@ -64,7 +78,11 @@ vsl_decoder_create_ex(uint32_t codec, int fps, uint32_t backend)
     usleep(1500 * 1000);
     calls         = 0;
     has_key_frame = 0;
-    first_picture = end_picture = end_released = 0;
+    first_picture = end_decoded = end_picture = end_released = 0;
+    for (int i = 0; i < BUFFERS; i++) {
+        if (!buffers[i]) { buffers[i] = memfd_create("picture", MFD_CLOEXEC); }
+        is_used[i] = 0;
+    }
     return &decoder;
 }
 
@@ -91,6 +109,20 @@ kind_of(const uint8_t* bytes, unsigned int length)
     }
 }
 
+// Writes the waiting pictures to free buffers.
+static void
+decode_waiting(void)
+{
+    for (int i = 0; i < BUFFERS && end_decoded < end_picture; i++) {
+        if (is_used[i]) { continue; }
+        struct picture* picture = &pictures[end_decoded++ % MAX_PICTURES];
+        uint8_t         width   = picture->width;
+        picture->buffer         = i;
+        is_used[i]              = 1;
+        if (pwrite(buffers[i], &width, 1, 0) != 1) { abort(); }
+    }
+}
+
 // Adds the picture of each message in the data.
 static void
 take(const uint8_t* bytes, unsigned int length)
@@ -107,7 +139,7 @@ take(const uint8_t* bytes, unsigned int length)
         if (!strcmp(kind, "key") || !strcmp(kind, "delta")) {
             int picture = bytes[end - 2];
             if (!is_lost(picture, kind)) {
-                pictures[end_picture++ % MAX_PICTURES] = picture;
+                pictures[end_picture++ % MAX_PICTURES].width = picture;
             }
             if (getenv("STUB_HOLD_MORE_FROM") &&
                 picture == setting("STUB_HOLD_MORE_FROM")) {
@@ -145,7 +177,8 @@ vsl_decode_frame(void*         dec,
     if (!strcmp(kind, "key")) { has_key_frame = 1; }
     if (!has_key_frame) { usleep(100 * 1000); }
     int ready_first = setting("STUB_READY_FIRST");
-    if (ready_first && first_picture < end_released) {
+    if (ready_first && first_picture < end_released &&
+        first_picture < end_decoded) {
         *frame = &pictures[first_picture++ % MAX_PICTURES];
         return 4;
     }
@@ -153,6 +186,8 @@ vsl_decode_frame(void*         dec,
 
     if (created == 1 && setting("STUB_SILENT")) { return 0; }
     take(bytes, length);
+    decode_waiting();
+    if (first_picture == end_decoded) { return 0; }
     if (end_picture - first_picture <= held &&
         !(ready_first && first_picture < end_released)) {
         return 0;
@@ -172,20 +207,20 @@ vsl_decoder_release(void* dec)
 void
 vsl_frame_release(void* frame)
 {
-    (void) frame;
+    is_used[((struct picture*) frame)->buffer] = 0;
+    decode_waiting();
 }
 
 int
 vsl_frame_handle(const void* frame)
 {
-    (void) frame;
-    return 0;
+    return buffers[((const struct picture*) frame)->buffer];
 }
 
 int
 vsl_frame_width(const void* frame)
 {
-    return *(const int*) frame;
+    return ((const struct picture*) frame)->width;
 }
 
 int

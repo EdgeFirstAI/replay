@@ -41,6 +41,7 @@ Entry point and core replay logic:
 
 - MCAP file memory-mapping and parsing
 - The replay loop: waiting for each message, shifting its times and publishing it
+- Decoding ahead: the next video message is decoded as soon as a picture was published, and the picture that comes out is held until the playback time of its stamp. A picture whose stamp is newer than the log time of its message, or more than two seconds older, is due with the message
 - `CameraFrame` synthesis from decoded video
 - Tracy profiler integration
 
@@ -76,6 +77,14 @@ The playback time of each message. Two readings of the log times before the firs
 
 Puts the messages in the order of their playback times while the file is read. A message is held while the timeline has an earlier one among the next 16,384 in the file, up to 64 MiB in total. Beyond that the earliest message held is sent without waiting.
 
+### upcoming.rs
+
+Reads up to two seconds of playback time, or about 64 MiB of messages, ahead of the next message to send, and yields the video messages in it early.
+
+### handles.rs
+
+The four file descriptors under which decoded H.264 pictures are published in turn. Each is made to refer to the buffer of the next picture with `dup3`. A receiver that counts the descriptors gets the number of pictures after which a descriptor is used again, whatever the number of buffers in the decoder.
+
 ### restamp.rs
 
 Shifts the `builtin_interfaces/Time` fields of CDR messages for `--restamp`. The fields are located by walking each message with the `ros2msg` definition recorded in the file.
@@ -103,6 +112,7 @@ H.264 and JPEG decoding:
     - Early when pictures were lost before the decoder returned its first one: by as many, and by the messages that were ignored in between. The stamp is never from more pictures back than the decoder can hold
     - Late by the other pictures, after a message with several pictures, which counts as one, while they are in the decoder. The next loop then starts with as many pictures of the previous one, which have stamps of the new loop or are dropped when it has none yet
     - That of another picture, for a picture that the decoder returns again or out of order in a damaged stretch of the video
+- The buffers of the last three published pictures are kept from the decoder. With one picture ready to be published, that leaves four of the eight picture buffers of the V4L2 decoder for decoding
 - Transient OUTPUT-queue backpressure retries
 - JPEG decode through `edgefirst-codec` into a pre-allocated NV12 dma-buf ring
 

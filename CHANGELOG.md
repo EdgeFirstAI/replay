@@ -31,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - One H.264 decoder is opened before the first loop starts and used for the whole run, instead of one opened during each loop.
 - Decoded pictures are published from the first key frame of each loop on. The recorded video is published in full.
 - When the H.264 decoder cannot be opened or fails, one error is logged per loop instead of one per video message, the rest of the loop is published without pictures, and a new decoder is opened before the next loop.
+- Pictures decoded from H.264 are published at the playback time of their stamp instead of after the video message that made the decoder return them, so that a running model service accepts them with `--restamp`.
+- Pictures decoded from H.264 are published under four file descriptors in turn, and the buffer of a picture is not written to until three more are published.
 - A warning is logged for each loop in which the H.264 video has no key frame that can be recognised.
 
 ### Fixed

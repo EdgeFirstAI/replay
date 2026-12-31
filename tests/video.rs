@@ -58,9 +58,27 @@ fn recording(format: &str, key_frames: bool) -> Vec<u8> {
     }
 }
 
-/// Two seconds of `/imu` at 100 Hz and `/camera/h264` at 30 Hz. The seconds in
-/// the stamp of a video frame are its index.
+/// A recording in which the seconds in the stamp of a video frame are its
+/// index.
 fn recording_of(format: &str, content: impl Fn(u64) -> Content) -> Vec<u8> {
+    let stamp = |i| Time {
+        sec: i as i32,
+        nanosec: 0,
+    };
+    recording_with_stamps(format, content, stamp)
+}
+
+/// Nanoseconds from the start of a recording to a video frame.
+fn at(index: u64) -> u64 {
+    index * 1000 * MS / 30
+}
+
+/// Two seconds of `/imu` at 100 Hz and `/camera/h264` at 30 Hz.
+fn recording_with_stamps(
+    format: &str,
+    content: impl Fn(u64) -> Content,
+    stamp: impl Fn(u64) -> Time,
+) -> Vec<u8> {
     let mut writer = Writer::new(Cursor::new(Vec::new())).unwrap();
     let schema = writer
         .add_schema("foxglove_msgs/msg/CompressedVideo", "ros2msg", VIDEO)
@@ -89,16 +107,13 @@ fn recording_of(format: &str, content: impl Fn(u64) -> Content) -> Vec<u8> {
         nals.extend([0x80, i as u8, last]);
         let mut data = Vec::new();
         FoxgloveCompressedVideo::builder()
-            .stamp(Time {
-                sec: i as i32,
-                nanosec: 0,
-            })
+            .stamp(stamp(i))
             .frame_id("camera")
             .data(&nals)
             .format(format)
             .encode_into_vec(&mut data)
             .unwrap();
-        messages.push((T0 + i * 1000 * MS / 30, video, data));
+        messages.push((T0 + at(i), video, data));
     }
     messages.sort_by_key(|(time, ..)| *time);
     for (time, channel_id, data) in messages {
@@ -201,8 +216,8 @@ struct Received {
 }
 
 impl Program {
-    /// Replays `loops` times with `--restamp`.
-    fn run_loops(&mut self, loops: usize) -> Received {
+    /// Replays with `--restamp` to a session.
+    fn start(&mut self) -> (Running, zenoh::Session) {
         let listen = || {
             let address = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr());
             let endpoint = format!("tcp/{}", address.unwrap());
@@ -225,13 +240,17 @@ impl Program {
             opened = listen();
         }
         let (endpoint, session) = opened.unwrap();
-        let subscriber = session.declare_subscriber("**").wait().unwrap();
-
         let log = self.dir.join("log");
         self.command
             .args(["--restamp", "--connect", &endpoint])
             .stdout(fs::File::create(&log).unwrap());
-        let running = Running(self.command.spawn().unwrap());
+        (Running(self.command.spawn().unwrap()), session)
+    }
+
+    /// Replays `loops` times with `--restamp`.
+    fn run_loops(&mut self, loops: usize) -> Received {
+        let (running, session) = self.start();
+        let subscriber = session.declare_subscriber("**").wait().unwrap();
         let mut received = Received {
             ages: vec![Duration::ZERO; loops],
             ahead: Duration::ZERO,
@@ -273,7 +292,7 @@ impl Program {
             let pictures = pictures.iter().map(|(index, stamp)| (*index, frame(stamp)));
             received.pictures.push(pictures.collect());
         }
-        received.log = fs::read_to_string(log).unwrap();
+        received.log = fs::read_to_string(self.dir.join("log")).unwrap();
         println!("oldest message of each loop: {:?}", received.ages);
         received
     }
@@ -402,6 +421,59 @@ fn stamps_are_late_by_the_pictures_a_decoder_starts_to_hold() {
     };
     let expected = [late(28).collect::<Vec<_>>(), late(0).collect()];
     assert_eq!(received.pictures, expected);
+}
+
+#[test]
+fn pictures_are_published_at_their_stamp_and_stay_intact() {
+    const LATENCY: u64 = 20 * MS;
+    const HANDLES: usize = 4;
+    let stamp = |i| {
+        let nanos = T0 + at(i) - LATENCY;
+        Time {
+            sec: (nanos / (1000 * MS)) as i32,
+            nanosec: (nanos % (1000 * MS)) as u32,
+        }
+    };
+    let video = recording_with_stamps("h264", key_frame_every_second, stamp);
+    for hold in [0, 2, 4] {
+        let mut program = Program::new(&format!("intact_{hold}"), &video);
+        program.command.env("STUB_HOLD", hold.to_string());
+        let (running, session) = program.start();
+        let frames = session.declare_subscriber("*/camera/frame").wait().unwrap();
+        let intact_for = Duration::from_nanos(at(HANDLES as u64 - 1) - at(1) / 4);
+        let mut ages = Vec::new();
+        let mut handles = std::collections::BTreeSet::new();
+        std::thread::scope(|scope| {
+            for _ in 0..2 * (FRAMES - FIRST_KEY_FRAME - hold) {
+                let sample = frames.recv_timeout(Duration::from_secs(10));
+                let sample = sample.unwrap().expect("a picture within 10 s");
+                let payload = sample.payload().to_bytes();
+                let picture = CameraFrame::<&[u8]>::from_cdr(&payload).unwrap();
+                let index = picture.tensor().shape().nth(1).unwrap();
+                let handle = picture.tensor().plane_at(0).unwrap().handle;
+                let stamp = picture.stamp();
+                let stamp = Duration::new(stamp.sec as u64, stamp.nanosec);
+                let age = |stamp: Duration| {
+                    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+                    now.unwrap().saturating_sub(stamp)
+                };
+                ages.push(age(stamp));
+                handles.insert(handle);
+                let buffer = format!("/proc/{}/fd/{handle}", running.0.id());
+                scope.spawn(move || {
+                    std::thread::sleep(intact_for.saturating_sub(age(stamp)));
+                    let content = fs::read(buffer).unwrap();
+                    if age(stamp) < intact_for + Duration::from_millis(5) {
+                        assert_eq!(u64::from(content[0]), index, "{hold} held");
+                    }
+                });
+            }
+        });
+        ages.sort_unstable();
+        println!("{hold} held: median age {:?}", ages[ages.len() / 2]);
+        assert!(ages[ages.len() / 2] < Duration::from_millis(15), "{ages:?}");
+        assert_eq!(handles.len(), HANDLES);
+    }
 }
 
 #[test]

@@ -4,6 +4,7 @@
 //! EdgeFirst MCAP replay service.
 
 mod args;
+mod handles;
 mod image_publish;
 mod metadata;
 mod output;
@@ -15,6 +16,7 @@ mod services;
 mod testing;
 mod timeline;
 mod topics;
+mod upcoming;
 mod video_decode;
 mod video_device;
 
@@ -28,6 +30,7 @@ use edgefirst_schemas::{
     sensor_msgs::CompressedImage,
 };
 use edgefirst_tensor::{DType, PixelFormat, PixelLayout, TensorMemory};
+use handles::Handles;
 use image_publish::HalImagePublisher;
 use log::{debug, error, info, warn};
 use mcap::{read::Options, Channel, Message, MessageStream, Summary};
@@ -39,6 +42,7 @@ use schedule::Schedule;
 use services::ServiceHandler;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+use std::os::fd::BorrowedFd;
 use std::{
     collections::HashSet,
     env,
@@ -58,7 +62,8 @@ use topics::{is_command, without_host, Selection};
 use tracing::{info_span, instrument};
 use tracing_subscriber::{layer::SubscriberExt as _, reload, Layer as _, Registry};
 use tracy_client::{frame_mark, secondary_frame_mark};
-use video_decode::{JpegStream, VideoDecoder};
+use upcoming::{Item, Upcoming, AHEAD};
+use video_decode::{JpegStream, Origin, Picture, VideoDecoder};
 use video_device::{DecoderDevice, SystemDevices};
 use videostream::{decoder::CodecBackend, frame::Frame};
 use zenoh::{bytes::Encoding, key_expr::OwnedKeyExpr, time::TimestampId, Session, Wait};
@@ -430,6 +435,7 @@ fn replay(
     let timestamp_id = TimestampId::from(session.zid());
     let src_pid = process::id();
     let mut restamper = Restamper::default();
+    let mut handles = Handles::default();
 
     // Hal-backed RGBA image publisher. Lives across replay-loop restarts;
     // its pre-allocated destination ring and inode-keyed source cache are
@@ -470,41 +476,87 @@ fn replay(
         let messages = messages(data)?
             .enumerate()
             .filter(|(_, message)| published(&message.channel.topic));
-        for (_, due, mut message) in Schedule::new(messages, timeline.times()?) {
-            let Some(key) = selection.publish.get(&message.channel.topic) else {
-                continue;
-            };
+        let messages = Schedule::new(messages, timeline.times()?)
+            .map(|(_, due, message)| Item { due, message });
+        let mut upcoming = Upcoming::new(messages, is_compressed_video);
+
+        let mut ready: Option<Picture> = None;
+        if let Some(decoder) = &mut video_decoder {
+            while ready.is_none() && run.load(Ordering::Relaxed) {
+                match decode_next(decoder, &mut upcoming) {
+                    Some(picture) => ready = picture,
+                    None => break,
+                }
+            }
+        }
+
+        while let Some(Item { due, message }) = upcoming.peek() {
             if !run.load(Ordering::Relaxed) {
                 return Ok(());
             }
-
-            let schema = match &message.channel.schema {
-                Some(v) => v.name.clone(),
-                None => "".to_string(),
-            };
-
+            let schema = schema_name(message).to_string();
             if schema == SCHEMA_DMA_BUFFER || schema == SCHEMA_CAMERA_FRAME {
                 // Recorded DMA/CameraFrame handles are process-local and stale.
+                upcoming.pop();
                 continue;
             }
 
+            let due = *due;
             let start = first.get_or_insert_with(|| Start::now(due, message.log_time));
-            let due = Duration::from_nanos(timeline::offset(start.due, due));
-            let due = Duration::try_from_secs_f64(due.as_secs_f64() / args.replay_speed)
-                .unwrap_or(Duration::MAX);
-            sleep(due.saturating_sub(start.instant.elapsed()));
+            let restamp_offset = if args.restamp {
+                start.restamp_offset
+            } else {
+                0
+            };
+
+            if let Some(decoder) = &mut video_decoder {
+                if let Some(picture) = ready.take_if(|picture| picture.origin.due <= due) {
+                    start.wait_until(picture.origin.due, args.replay_speed);
+                    let time = picture.origin.time.saturating_add_signed(restamp_offset);
+                    let output = Output {
+                        session,
+                        timestamp: output::timestamp(time, timestamp_id),
+                    };
+                    publish_picture(
+                        decoder,
+                        &picture,
+                        restamp::shifted(picture.origin.stamp, restamp_offset),
+                        src_pid,
+                        &mut handles,
+                        &mut frame_seq,
+                        &mut frame_cdr,
+                        args,
+                        &output,
+                        hal_publisher.as_mut(),
+                    );
+                    args.tracy.then(|| secondary_frame_mark!("h264"));
+                    decoder.keep(picture.frame);
+                    ready = decode_next(decoder, &mut upcoming).flatten();
+                    continue;
+                }
+                if ready.is_none() && schema == SCHEMA_COMPRESSED_VIDEO {
+                    ready = decode_next(decoder, &mut upcoming).flatten();
+                    if ready.is_some() {
+                        continue;
+                    }
+                }
+            }
+
+            let Some(Item { mut message, .. }) = upcoming.pop() else {
+                break;
+            };
+            let Some(key) = selection.publish.get(&message.channel.topic) else {
+                continue;
+            };
+            start.wait_until(due, args.replay_speed);
 
             let mut publish_time = match message.publish_time {
                 0 => message.log_time,
                 time => time,
             };
             if args.restamp {
-                restamper.shift(
-                    &message.channel,
-                    message.data.to_mut(),
-                    start.restamp_offset,
-                );
-                publish_time = publish_time.saturating_add_signed(start.restamp_offset);
+                restamper.shift(&message.channel, message.data.to_mut(), restamp_offset);
+                publish_time = publish_time.saturating_add_signed(restamp_offset);
             }
             let output = Output {
                 session,
@@ -513,17 +565,6 @@ fn replay(
 
             if schema == SCHEMA_COMPRESSED_VIDEO {
                 has_h264 = true;
-                stream_h264(
-                    &message,
-                    video_decoder.as_mut(),
-                    src_pid,
-                    &mut frame_seq,
-                    &mut frame_cdr,
-                    args,
-                    &output,
-                    hal_publisher.as_mut(),
-                );
-                args.tracy.then(|| secondary_frame_mark!("h264"));
             }
 
             // we don't use jpeg for DMA buffer when h264 is present
@@ -564,6 +605,15 @@ fn replay(
     }
 }
 
+fn schema_name<'a>(message: &'a Message) -> &'a str {
+    let schema = message.channel.schema.as_ref();
+    schema.map_or("", |schema| &schema.name)
+}
+
+fn is_compressed_video(message: &Message) -> bool {
+    schema_name(message) == SCHEMA_COMPRESSED_VIDEO
+}
+
 /// Start of one pass through a recording.
 struct Start {
     /// Playback time of the message sent first.
@@ -581,51 +631,95 @@ impl Start {
             restamp_offset: offset_between(log_time, unix_nanos(SystemTime::now())),
         }
     }
+
+    /// Sleeps until the playback time `due` at `speed`.
+    fn wait_until(&self, due: i128, speed: f64) {
+        let due = Duration::from_nanos(timeline::offset(self.due, due));
+        let due = Duration::try_from_secs_f64(due.as_secs_f64() / speed).unwrap_or(Duration::MAX);
+        sleep(due.saturating_sub(self.instant.elapsed()));
+    }
 }
 
+/// Passes the next video message to `decoder`, and returns the picture that
+/// comes out, if any. Returns `None` when there is no video message to pass.
+#[instrument(skip_all)]
+fn decode_next<I: Iterator<Item = Item>>(
+    decoder: &mut VideoDecoder,
+    upcoming: &mut Upcoming<I>,
+) -> Option<Option<Picture>> {
+    let Item { due, message } = upcoming.next_video()?;
+    let video = match FoxgloveCompressedVideo::<&[u8]>::from_cdr(&message.data) {
+        Ok(v) => v,
+        Err(e) => {
+            error!("Could not deserialize CompressedVideo message: {:?}", e);
+            return Some(None);
+        }
+    };
+    if video.format() != "h264" {
+        error!("Unsupported CompressedVideo format {}", video.format());
+        return Some(None);
+    }
+    let origin = origin_of(*due, message, video.stamp());
+    match decoder.decode_h264_msg(video.data(), origin) {
+        Ok(Some((frame, origin))) => Some(Some(Picture {
+            frame,
+            origin,
+            frame_id: video.frame_id().to_owned(),
+        })),
+        Ok(None) => Some(None),
+        Err(e) => {
+            error!("Could not decode video message: {:?}", e);
+            Some(None)
+        }
+    }
+}
+
+/// When to publish the picture of a video message that is due at `due`: at the
+/// playback time of its `stamp`, or with the message when that is not within
+/// [`AHEAD`] before it.
+fn origin_of(due: i128, message: &Message, stamp: Time) -> Origin {
+    let nanos = i128::from(stamp.sec) * 1_000_000_000 + i128::from(stamp.nanosec);
+    let age = i128::from(message.log_time) - nanos;
+    let age = u64::try_from(age)
+        .ok()
+        .filter(|age| u128::from(*age) <= AHEAD.as_nanos())
+        .unwrap_or(0);
+    let time = match message.publish_time {
+        0 => message.log_time,
+        time => time,
+    };
+    Origin {
+        stamp,
+        due: due.saturating_sub(age.into()),
+        time: time.saturating_sub(age),
+    }
+}
+
+/// Publishes a decoded picture as `CameraFrame`, and as RGBA image when that is
+/// enabled.
 #[instrument(skip_all)]
 #[allow(clippy::too_many_arguments)]
-fn stream_h264(
-    message: &Message,
-    video_decoder: Option<&mut VideoDecoder>,
+fn publish_picture(
+    decoder: &VideoDecoder,
+    picture: &Picture,
+    stamp: Time,
     src_pid: u32,
+    handles: &mut Handles,
     frame_seq: &mut u64,
     frame_cdr: &mut Vec<u8>,
     args: &Args,
     output: &Output,
     hal_publisher: Option<&mut HalImagePublisher>,
 ) {
-    let video = match FoxgloveCompressedVideo::<&[u8]>::from_cdr(&message.data) {
-        Ok(v) => v,
-        Err(e) => {
-            error!("Could not deserialize CompressedVideo message: {:?}", e);
-            return;
-        }
-    };
-    if video.format() != "h264" {
-        error!("Unsupported CompressedVideo format {}", video.format());
-        return;
-    }
-
-    let Some(video_decoder) = video_decoder else {
-        return;
-    };
-    let (frame, stamp) = match video_decoder.decode_h264_msg(video.data(), video.stamp()) {
-        Ok(Some(f)) => f,
-        Ok(None) => return,
-        Err(e) => {
-            error!("Could not decode video message: {:?}", e);
-            return;
-        }
-    };
-
-    let frame_id = video.frame_id();
-
+    let Picture {
+        frame, frame_id, ..
+    } = picture;
     if let Err(e) = publish_frame_camera(
-        &frame,
+        frame,
         stamp,
         frame_id,
         src_pid,
+        handles,
         frame_seq,
         frame_cdr,
         &args.dma_topic,
@@ -635,14 +729,14 @@ fn stream_h264(
     }
 
     if let Some(publisher) = hal_publisher {
-        let (vw, vh) = match video_decoder.crop() {
+        let (vw, vh) = match decoder.crop() {
             Ok(c) => (c.width() as u32, c.height() as u32),
             Err(e) => {
                 warn!("hal publish skipped — decoder crop unavailable: {:?}", e);
                 return;
             }
         };
-        if let Err(e) = publisher.publish_from_frame(&frame, vw, vh, stamp, frame_id, output) {
+        if let Err(e) = publisher.publish_from_frame(frame, vw, vh, stamp, frame_id, output) {
             warn!("hal image publish failed: {:?}", e);
         }
     }
@@ -723,12 +817,14 @@ fn publish_frame_camera(
     stamp: Time,
     frame_id: &str,
     pid: u32,
+    handles: &mut Handles,
     seq: &mut u64,
     cdr: &mut Vec<u8>,
     topic: &str,
     output: &Output,
 ) -> Result<(), Box<dyn Error>> {
-    let fd = frame.handle()?;
+    // SAFETY: `frame` keeps the descriptor open.
+    let buffer = unsafe { BorrowedFd::borrow_raw(frame.handle()?) };
     let width = frame.width()? as u32;
     let height = frame.height()? as u32;
     let stride = frame.stride()? as u32;
@@ -740,6 +836,7 @@ fn publish_frame_camera(
         )
     })?;
     let length = dma_buffer_length(format, stride, height)?;
+    let fd = handles.assign(buffer)?;
 
     publish_camera_frame(
         stamp, frame_id, pid, fd, width, height, stride, format, length, seq, cdr, topic, output,

@@ -135,6 +135,25 @@ The video must be an Annex B stream, where each NAL unit follows a start code. A
 
 No video device is opened when the replayed topics hold no H.264 video, or with `--list`.
 
+Pictures are decoded ahead of time. Each is published at the playback time of its stamp, before its video message, when the stamp is at most two seconds older than the log time of that message, and together with its video message otherwise. Before a loop starts, video from its first two seconds is decoded until the first picture is ready. Published pictures use four file descriptors in turn, and the buffer of a picture is not written to until three more pictures are published.
+
+### Running a model on a recording
+
+A running model service can process the pictures of a recording, for example to compare models on the same drive. Start the model service with the model to test, then replay without the recorded results of the model:
+
+```bash
+sudo systemctl start model
+sudo edgefirst-replay recording.mcap --system --restamp --ignore-topics "model/**"
+```
+
+- `--restamp` is required. The model skips pictures whose stamps are not current.
+- `--ignore-topics "model/**"` leaves out the recorded results, so that only the running model publishes them.
+- `--system` stops the camera service, which would publish on `camera/frame` as well, and the services that publish the other replayed topics. It does not stop the model service, because its topics are ignored. It does not start it either.
+- Start the model before replay: its unit starts the camera service as well, which `--system` then stops. To change the model during a replay, restart it with `sudo systemctl restart --job-mode=ignore-dependencies model`, which leaves the camera service stopped.
+- Keep the default `--replay-speed`. At other speeds the stamps drift from the current time.
+- The recorded results of other services were made with the recorded model. To run fusion on the new results, start it before replay as well and use `--ignore-topics "model/** fusion/**"`.
+- The recording needs H.264 video, with stamps from the same clock as its log times.
+
 ### Topic names
 
 Replay joins Zenoh in a namespace named after the host, like the other EdgeFirst services, and publishes each recorded topic without its leading `/`: `/camera/h264` is published as `camera/h264`, which is `<hostname>/camera/h264` on the wire. `--topics`, `--ignore-topics`, `--dma-topic` and `--camera-image-topic` take the same names, with or without the leading `/`. Filters are Zenoh key expressions, so `camera/**` matches every camera topic.
@@ -213,7 +232,7 @@ Holding these topics back does not stop a running controller from acting on the 
 
 ### Timing
 
-Messages are sent in the order of their log times, with the gaps they were recorded with, divided by `--replay-speed`. Recorders can write a message after others that were logged later, so replay reads ahead and holds up to 64 MiB of messages to put them in order. When that is not enough, a message that is found too late is sent at once. The messages of one topic are always sent in the order they were written.
+Recorded messages are sent in the order of their log times, with the gaps they were recorded with, divided by `--replay-speed`. Recorders can write a message after others that were logged later, so replay reads ahead and holds up to 64 MiB of messages to put them in order. When that is not enough, a message that is found too late is sent at once. The messages of one topic are always sent in the order they were written.
 
 Steps of the recorder's clock that are described by `clock_step` records are taken out. Any other pause is shortened to one typical interval of the topic that ends it when it is longer than 60 s and also longer than ten of these intervals, where the typical interval is the median gap between the messages of that topic. Every pause of up to 60 s plays as recorded, also when it is a step of the clock without a `clock_step` record.
 

@@ -170,6 +170,16 @@ mod tests {
     }
 
     #[test]
+    fn a_service_whose_topics_are_ignored_is_not_stopped() {
+        let recorded = ["/camera/h264", "/model/output", "/model/info"];
+        let ignored = ["model/**".try_into().unwrap()];
+        let recorded = std::collections::HashSet::from(recorded.map(String::from));
+        let selection = crate::topics::select(recorded, &[], &ignored, &[], None);
+        let published: Vec<_> = selection.publish.values().map(|k| k.as_str()).collect();
+        assert_eq!(units(&published), ["camera", "edgefirst-camera"]);
+    }
+
+    #[test]
     fn a_service_is_stopped_once() {
         assert_eq!(units(&["/camera/h264", "/camera/info"]).len(), 2);
     }

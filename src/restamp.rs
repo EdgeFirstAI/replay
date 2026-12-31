@@ -4,6 +4,7 @@
 //! Shifts the times inside CDR messages, located through the `ros2msg`
 //! definition recorded with the channel.
 
+use edgefirst_schemas::builtin_interfaces::Time;
 use log::warn;
 use mcap::{Channel, Schema};
 use std::collections::{HashMap, HashSet};
@@ -238,6 +239,18 @@ fn min_size(types: &[Type], kind: Kind) -> usize {
         Kind::Text | Kind::WideText => 4,
         Kind::Time | Kind::OtherTime => 8,
         Kind::Struct(id) => types[id].min_size,
+    }
+}
+
+/// Adds `offset` nanoseconds to `time`, unless it is zero or the result does
+/// not fit.
+pub fn shifted(time: Time, offset: i64) -> Time {
+    let mut bytes = [time.sec.to_le_bytes(), time.nanosec.to_le_bytes()].concat();
+    shift_time(&mut bytes, false, offset);
+    let word = |at: usize| [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]];
+    Time {
+        sec: i32::from_le_bytes(word(0)),
+        nanosec: u32::from_le_bytes(word(4)),
     }
 }
 
