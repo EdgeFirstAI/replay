@@ -7,11 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `--allow-command-topics` (env `ALLOW_COMMAND_TOPICS`) publishes the named topics that command the robot and logs a warning.
+- A hostname in front of the recorded topic names is removed when the recording's `recording_host` metadata record names it as the topic prefix, so that the topics are published under the hostname of the system that runs replay.
+- `--recorded-hostname` (env `RECORDED_HOSTNAME`) names the hostname to remove from recordings without a usable record, and is ignored for the others. A warning is logged when the topics of a recording without the record may start with a hostname. The option alone does not release a command topic, and replay stops when removing a hostname would give two topics the same name.
+- `--restamp` (env `RESTAMP`) shifts message stamps and sample timestamps by one fixed amount per loop, so that the recording starts at the current time.
+- Samples carry the recorded `publish_time` as their Zenoh timestamp.
+- `clock_step` records are honoured, and other pauses longer than 60 s and than ten typical intervals of the topic are shortened to one interval.
+- `--system` covers the costmap, planner, controller and odometry services, and both the short and the `edgefirst-` unit names of every service.
+- Files without a summary or an end, for example after a power loss, can be replayed.
+
 ### Changed
 
+- **Breaking:** `cmd_vel`, `safety_stop`, `estop`, `controller/stop`, `controller/mode`, `controller/cmd`, `follow/enable`, `follow/cmd`, `planner/goal_pose`, `planner/goal`, `robot/cmd_vel`, `robot/safety_stop` and `robot/estop` are not published unless `--allow-command-topics` names them. Only these exact names are held back.
+- **Breaking:** The Zenoh session is opened in the hostname namespace, and topics are published under their recorded name without the leading `/` instead of under `rt/`.
+- **Breaking:** `--dma-topic` defaults to `camera/frame`. `--topics`, `--ignore-topics`, `--dma-topic` and `--camera-image-topic` take names without the `rt/` prefix, with an optional leading `/`.
+- **Breaking:** `--system` exits with status 1 before anything is published when a service cannot be stopped, instead of logging a warning and going on.
+- **Breaking:** Replay exits with status 1 when the file cannot be replayed, or when no message was selected to publish, instead of exiting with status 0 or starting over without end.
 - `CameraFrame` tensor `storage_kind` and `dtype` are taken from the HAL vocabulary (`TensorMemory::DmaBuf.code()`, `DType::U8.code()`) instead of literal numbers, and `format` is the HAL wire name from `PixelFormat::as_str()`. The values on the wire are unchanged (`2`, `0`, `"NV12"`/`"YUYV"`) (EDGEAI-2196).
 - Added a direct dependency on `edgefirst-tensor` 0.34.1 (`static` feature only) for the shared tensor vocabulary (EDGEAI-2196).
 - **Breaking:** Minimum supported Rust version is now 1.94, declared as `rust-version` in `Cargo.toml` (EDGEAI-2196).
+- One H.264 decoder is opened before the first loop starts and used for the whole run, instead of one opened during each loop.
+- Decoded pictures are published from the first key frame of each loop on. The recorded video is published in full.
+- When the H.264 decoder cannot be opened or fails, one error is logged per loop instead of one per video message, the rest of the loop is published without pictures, and a new decoder is opened before the next loop.
+- Pictures decoded from H.264 are published at the playback time of their stamp instead of after the video message that made the decoder return them.
+- Pictures decoded from H.264 are published under four file descriptors in turn, and the buffer of a picture is not written to until three more are published. With the Hantro library it is three descriptors and two pictures. When the decoder needs more buffers, a warning is logged and fewer are used.
+- A warning is logged when `--restamp` is used with a recording that has a clock step or a pause that is shortened.
+- A warning is logged for each loop in which the H.264 video has no key frame that can be recognised.
+
+### Fixed
+
+- Replay finds the H.264 decoder by reading device capabilities and formats only, and names it to libvideostream in `VSL_V4L2_DECODER_DEV` unless it is already set. A device that cannot be opened is reported and tried again before the next loop, and Hantro is used only when there is no such device or `VSL_CODEC_BACKEND` is `hantro`. Buffers are no longer requested on camera devices.
+- In a recording without lost pictures, pictures decoded from H.264 carry the stamp of their own video message instead of that of a later one that made the decoder return them.
+- Messages are no longer sent late at the start of each loop while the H.264 decoder is opened.
+- Environment variables that are set but empty, such as `CONNECT=""` and `LISTEN=""` in `replay.default`, are treated as not set instead of stopping replay at startup.
+- A message logged before the first one no longer stalls the replay.
+- Messages written to the file late are sent when they are due instead of in a burst. Up to 64 MiB of messages are held to put them in order.
+- Messages are sent with the encoding recorded on their channel instead of always `application/cdr`.
+- The recorder's `/clock_step` topic is not published.
+- A recorded topic whose name is not a valid Zenoh key is skipped with a warning.
 
 ## [3.0.0] - 2026-09-15
 

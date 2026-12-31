@@ -31,14 +31,56 @@ REPLAY_SPEED="1.0"
 # ---------------------------------------------------------------------------
 # Space-delimited list of Zenoh topics to publish from the recording.
 # When empty, all topics found in the MCAP file are published.
-# Topics starting with "/" are automatically prefixed with "rt".
-# Example: TOPICS="rt/camera/h264 rt/objectdetection/boxes"
+# Topics are named without the hostname; a leading "/" is optional.
+# Zenoh wildcards are accepted.
+# Example: TOPICS="camera/h264 model/**"
 TOPICS=""
 
 # Space-delimited list of Zenoh topics to ignore during replay. Messages
 # on these topics will be skipped even if they appear in the recording.
-# Example: IGNORE_TOPICS="rt/camera/frame rt/camera/jpeg"
+# Example: IGNORE_TOPICS="fusion/** camera/jpeg"
 IGNORE_TOPICS=""
+
+# Space-delimited list of topics that command the robot to publish as well.
+# WARNING: publishing these on a unit connected to a robot can move it or
+# release a stop. They are held back unless named here, even when TOPICS
+# matches them.
+# The names are matched exactly. Commands recorded from a robot whose command
+# topics have other names, for example base/cmd_vel, ARE published. Check the
+# topics of a recording with "edgefirst-replay FILE --list" before replaying
+# it, and name such topics in IGNORE_TOPICS.
+# Wildcards are not accepted.
+# Accepted values:
+#   cmd_vel
+#   safety_stop
+#   estop
+#   controller/stop
+#   controller/mode
+#   controller/cmd
+#   follow/enable
+#   follow/cmd
+#   planner/goal_pose
+#   planner/goal
+#   robot/cmd_vel
+#   robot/safety_stop
+#   robot/estop
+# Example: ALLOW_COMMAND_TOPICS="planner/goal_pose"
+ALLOW_COMMAND_TOPICS=""
+
+# Hostname to remove from the start of the recorded topic names, for recordings
+# that store topics as /<hostname>/camera/h264 but do not say which host made
+# them. It is ignored for recordings that do. When empty, only a prefix named
+# by the recording itself is removed.
+# Example: RECORDED_HOSTNAME="verdin-imx8mp-12345678"
+RECORDED_HOSTNAME=""
+
+# ---------------------------------------------------------------------------
+# Timestamps
+# ---------------------------------------------------------------------------
+# Shift message stamps and sample timestamps by one fixed amount, so that the
+# recording starts at the current time. Each loop uses a new amount. When
+# false, the recorded times are kept.
+RESTAMP="false"
 
 # ---------------------------------------------------------------------------
 # Logging

@@ -1,13 +1,14 @@
 // Copyright 2025 Au-Zone Technologies Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Hal-backed RGBA publisher for `rt/camera/image`.
+//! Hal-backed RGBA publisher for `camera/image`.
 //!
 //! Converts decoder-native NV12 frames (h264) or hal-decoded NV12 tensors
 //! (jpeg) to RGBA using `edgefirst_hal::image::ImageProcessor` and publishes
 //! as `sensor_msgs/Image`. Enabled via `--camera-image-topic`. The
 //! camera-native `CameraFrame` path is independent of this module.
 
+use crate::output::Output;
 use edgefirst_hal::image::{Crop, Flip, ImageProcessor, ImageProcessorTrait, Rect, Rotation};
 use edgefirst_hal::tensor::{DType, PixelFormat, TensorDyn, TensorMapTrait, TensorTrait};
 use edgefirst_schemas::{builtin_interfaces::Time, sensor_msgs::Image};
@@ -20,10 +21,7 @@ use std::{
 };
 use tracing::instrument;
 use videostream::frame::Frame;
-use zenoh::{
-    bytes::{Encoding, ZBytes},
-    Session, Wait,
-};
+use zenoh::bytes::Encoding;
 
 const ROS_IMAGE_SCHEMA: &str = "sensor_msgs/msg/Image";
 const RGBA_ENCODING: &str = "rgba8";
@@ -32,7 +30,7 @@ const RGBA_ENCODING: &str = "rgba8";
 ///
 /// Owns a pre-allocated RGBA destination ring (never freed) and an
 /// inode-keyed source-tensor cache (populated lazily as new pool slots
-/// appear, never freed during a decoder session). The processor is created
+/// appear, freed when the decoder is replaced). The processor is created
 /// once and reused.
 pub struct HalImagePublisher {
     topic: String,
@@ -65,6 +63,13 @@ impl HalImagePublisher {
         }
     }
 
+    /// Releases the source buffers of a decoder that is no longer used.
+    pub fn release_sources(&mut self) {
+        if let Some(ready) = &mut self.state {
+            ready.src_cache.clear();
+        }
+    }
+
     /// Convert a videostream NV12 Frame to RGBA and publish.
     ///
     /// `visible_width`/`visible_height` come from `Decoder::crop()` and pin
@@ -78,7 +83,7 @@ impl HalImagePublisher {
         visible_height: u32,
         stamp: Time,
         frame_id: &str,
-        session: &Session,
+        output: &Output,
     ) -> Result<(), Box<dyn Error>> {
         let fd = frame.handle()?;
         let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
@@ -123,7 +128,7 @@ impl HalImagePublisher {
             stamp,
             frame_id,
             topic,
-            session,
+            output,
             cdr_scratch,
         )
     }
@@ -137,11 +142,11 @@ impl HalImagePublisher {
         visible_height: u32,
         stamp: Time,
         frame_id: &str,
-        session: &Session,
+        output: &Output,
     ) -> Result<(), Box<dyn Error>> {
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (src, visible_width, visible_height, stamp, frame_id, session);
+            let _ = (src, visible_width, visible_height, stamp, frame_id, output);
             return Err("hal tensor publish requires Linux dma-buf".into());
         }
         #[cfg(target_os = "linux")]
@@ -186,7 +191,7 @@ impl HalImagePublisher {
                 stamp,
                 frame_id,
                 topic,
-                session,
+                output,
                 cdr_scratch,
             )
         }
@@ -201,7 +206,7 @@ fn convert_and_publish(
     stamp: Time,
     frame_id: &str,
     topic: &str,
-    session: &Session,
+    output: &Output,
     cdr_scratch: &mut Vec<u8>,
 ) -> Result<(), Box<dyn Error>> {
     let dst_idx = ready.next_dst;
@@ -268,12 +273,7 @@ fn convert_and_publish(
     }
     drop(map);
 
-    session
-        .put(topic, ZBytes::from(cdr_scratch.as_slice()))
-        .encoding(enc)
-        .wait()
-        .map_err(|e| format!("zenoh put failed: {e:?}"))?;
-    Ok(())
+    output.put(topic, cdr_scratch.as_slice(), enc)
 }
 
 fn ensure_ready<'a>(

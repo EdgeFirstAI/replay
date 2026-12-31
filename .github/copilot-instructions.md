@@ -183,11 +183,19 @@ sharing for NXP i.MX platforms.
 ```
 src/
 ├── main.rs            # Entry point, replay loop, CameraFrame publishing
+├── topics.rs          # Topic names, filters, topics that command the robot
+├── timeline.rs        # Playback times, clock steps, long gaps
+├── upcoming.rs        # Messages read ahead, for decoding video early
+├── handles.rs         # File descriptors of the published H.264 pictures
+├── restamp.rs         # Shifts the times inside CDR messages
+├── output.rs          # Zenoh put with recorded encoding and time
 ├── image_publish.rs   # Optional HAL RGBA sensor_msgs/Image side channel
 ├── video_decode.rs    # V4L2 H.264 + HAL JPEG decode
+├── video_device.rs    # Search for the V4L2 H.264 decoder
 ├── args.rs            # CLI argument parsing, Zenoh configuration
 ├── services.rs        # System service management for topic conflicts
-└── services.json      # Topic-to-service mapping
+├── services.json      # Topic-to-service mapping
+└── testing.rs         # Synthetic recordings and loopback sessions for tests
 ```
 
 ### CameraFrame Publishing
@@ -198,7 +206,29 @@ Synthesize `edgefirst_msgs/msg/CameraFrame` to match camera 4.x:
 - `shape = [height, width]`, `strides = [row_stride_bytes, pixel_stride]`
 - Single-plane contiguous dma-buf (`handle` is the fd, not an index)
 - Skip recorded `DmaBuffer` and `CameraFrame` — fds are process-local
-- Default topic is `rt/camera/frame` (`--dma-topic`)
+- Default topic is `camera/frame` (`--dma-topic`)
+
+### Running a Model on a Recording
+
+`edgefirst-replay recording.mcap --system --restamp --ignore-topics "model/**"` feeds a running model service. The service counts the different `handle` values and skips a picture that is older than about that number of frame periods, less 1.25. For that:
+
+- Publish a picture at the playback time of its stamp
+- Take each `handle` for an H.264 picture from `Handles`, not from the decoder's frame
+- Pass each published frame to `VideoDecoder::keep`, which holds its buffer for `max_kept` more pictures. The number of handles is one more than that
+- `--system` must not stop a service whose topics are all ignored
+
+### Topics That Command the Robot
+
+Replay does not publish control and command messages by default. When a service gets a new topic that commands or controls the robot, add its exact name in all of these places together:
+
+- `COMMAND_TOPICS` in `src/topics.rs`
+- `src/services.json`, with the services that publish it, or an empty list
+- The help of `--allow-command-topics` in `src/args.rs`
+- The table under "Topics that command the robot" in `README.md`
+- The accepted values of `ALLOW_COMMAND_TOPICS` in `replay.default`
+- `CHANGELOG.md`
+
+Do not add status or feedback topics. Tests compare the names in the help, `README.md`, `replay.default` and the breaking change in `CHANGELOG.md` with `COMMAND_TOPICS`, and must keep passing.
 
 ### Common Pitfalls
 

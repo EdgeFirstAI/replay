@@ -8,6 +8,10 @@ version = "3.0.0"
 edition = "2021"
 rust-version = "1.94"
 
+[[test]]
+name = "env_scrub"
+harness = false
+
 [profile.release]
 opt-level = 3
 lto = true
@@ -39,7 +43,7 @@ edgefirst-tensor = { version = "0.34.1", default-features = false, features = ["
 log = { version = "0.4.27", features = ["release_max_level_debug"] }
 mcap = "0.18.0"
 memmap2 = "0.9.5"
-nix = { version = "0.31.2", features = ["fs", "time"] }
+nix = { version = "0.31.2", features = ["fs", "hostname", "ioctl", "time"] }
 serde_json = "1.0.140"
 tracing = "0.1.41"
 tracing-journald = "0.3.1"
